@@ -1,0 +1,183 @@
+# -*- coding: utf-8 -*-
+"""Вспомогательные функции и работа с файлом рекордов/настроек."""
+
+import json
+import math
+import time as _time
+
+from .config import CAMPAIGN_LEVELS, DIFFS, RECORDS_PATH, SCORE_BASE, STAR_PAR
+
+
+def pol(cx, cy, r, a):
+    return (cx + r * math.cos(a), cy + r * math.sin(a))
+
+
+def ease_out(t):
+    return 1.0 - (1.0 - t) ** 3
+
+
+def fmt_time(sec):
+    # ограничиваем сверху: ширина строки времени в интерфейсе не растёт бесконечно
+    # (партию можно оставить открытой на любой срок)
+    sec = max(0, min(int(sec), 3599999))     # до 999:59:59
+    if sec >= 6000:                          # от 100 минут — часы:минуты:секунды
+        return "{}:{:02d}:{:02d}".format(sec // 3600, sec // 60 % 60, sec % 60)
+    return "{}:{:02d}".format(sec // 60, sec % 60)
+
+
+def _plural(n, one, few, many):
+    """Русская форма существительного: 1 ход / 2 хода / 5 ходов, 21 ход."""
+    n = abs(int(n)) % 100
+    if 11 <= n <= 14:
+        return many
+    d = n % 10
+    if d == 1:
+        return one
+    if 2 <= d <= 4:
+        return few
+    return many
+
+
+def plural_moves(n):
+    return _plural(n, "ход", "хода", "ходов")
+
+
+def plural_points(n):
+    return _plural(n, "очко", "очка", "очков")
+
+
+def _valid_daily(x):
+    """Привести "вызов дня" к валидной дате YYYY-MM-DD или None."""
+    if not isinstance(x, str):
+        return None
+    try:
+        _time.strptime(x, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return x
+
+
+def _int_or(x, default=0):
+    """Безопасное целое >= 0 (файл records мог быть повреждён вручную)."""
+    try:
+        return max(0, int(x))
+    except (TypeError, ValueError):
+        return default
+
+
+def _norm_records(recs):
+    """Выбросить битые записи рекордов: без ходов/времени или с мусором."""
+    if not isinstance(recs, dict):
+        return {}
+    for k in list(recs):
+        v = recs[k]
+        if not isinstance(v, dict):
+            recs.pop(k)
+            continue
+        try:
+            # капы согласованы с fmt_time и шириной строк интерфейса:
+            # рукотворные гигантские числа не должны ломать вёрстку
+            v["moves"] = max(0, min(int(v["moves"]), 999999))
+            v["time"] = max(0.0, min(float(v["time"]), 3599999.0))
+        except (KeyError, TypeError, ValueError):
+            recs.pop(k)
+    return recs
+
+
+def _norm_campaign(c):
+    """Привести прогресс кампании к актуальному числу уровней."""
+    def _int(x, default=None):
+        try:
+            return int(x)
+        except (TypeError, ValueError):
+            return default
+    n = len(CAMPAIGN_LEVELS)
+    stars = [_int(s, 0) for s in (c.get("stars") or [])][:n]
+    best = [_int(b) for b in (c.get("best") or [])][:n]
+    c["stars"] = [max(0, min(3, s)) for s in stars] + [0] * max(0, n - len(stars))
+    c["best"] = [None if b is None else max(0, b) for b in best] \
+        + [None] * max(0, n - len(best))
+    c["unlocked"] = max(1, min(n, _int(c.get("unlocked", 1), 1)))
+    return c
+
+
+def load_records():
+    """Рекорды и настройки (лежат рядом со скриптом)."""
+    try:
+        with open(RECORDS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data["records"] = _norm_records(data.get("records"))
+            data["sound"] = bool(data.get("sound", True))
+            data["ghost"] = bool(data.get("ghost", True))
+            if data.get("last_diff") not in DIFFS:
+                data["last_diff"] = "normal"
+            data["score"] = _int_or(data.get("score", 0))
+            st = data.get("stats")
+            if not isinstance(st, dict):
+                st = {}
+            data["stats"] = {"games": _int_or(st.get("games")),
+                             "wins": _int_or(st.get("wins"))}
+            if not isinstance(data.get("campaign"), dict):
+                data["campaign"] = {}    # список/строка в файле — не прогресс
+            _norm_campaign(data["campaign"])
+            return data
+    except Exception:
+        pass
+    return {"records": {}, "sound": True, "ghost": True, "score": 0,
+            "stats": {"games": 0, "wins": 0}, "last_diff": "normal",
+            "campaign": _norm_campaign({})}
+
+
+def save_records(data):
+    try:
+        with open(RECORDS_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def calc_stars(diff, moves):
+    """Звёзды за эффективность: ходы против "паритета" сложности."""
+    p3, p2 = STAR_PAR[diff]
+    if moves <= p3:
+        return 3
+    if moves <= p2:
+        return 2
+    return 1
+
+
+def win_points(diff, moves, daily=False, campaign=False):
+    """Очки за победу с результатом "moves".
+
+    Свободная игра: база режима + 50 за звезду + бонус за экономию ходов.
+    Вызов дня: база "daily" + те же надбавки.
+    Кампания: 100 очков за звезду + бонус, без базы.
+    Бонус за эффективность: 5 очков за каждый ход меньше трёхзвёздочного
+    паритета, но не более 300.
+    """
+    stars = calc_stars(diff, moves)
+    p3 = STAR_PAR[diff][0]
+    eff = min(300, max(0, p3 - moves) * 5)
+    if campaign:
+        return stars * 100 + eff
+    base = SCORE_BASE["daily" if daily else diff]
+    return base + stars * 50 + eff
+
+
+def _pack_cells(d):
+    """Словарь {(r,c): v} → JSON-словарь с ключами "r,c"."""
+    return {"{},{}".format(k[0], k[1]): v for k, v in d.items()}
+
+
+def _unpack_cells(d):
+    out = {}
+    for k, v in (d or {}).items():
+        r, c = k.split(",")
+        out[(int(r), int(c))] = v
+    return out
+
+
+def neighbors4(p):
+    r, c = p
+    return ((r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1))

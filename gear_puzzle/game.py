@@ -1,0 +1,1336 @@
+# -*- coding: utf-8 -*-
+"""Класс Game: состояние партии, события, обновление и отрисовка."""
+
+import math
+import random
+import time as _time
+
+import pygame
+
+from .config import (BTN_H, CAMPAIGN_LEVELS, CELL, CELL_BG, DIFFS,
+                     DRIVER_STYLE, GEAR_R, GEAR_TEETH, GEAR_TOOTH, GOLD,
+                     GOLD_L, GOLD_STYLE, GLOW, GREEN, H, HOLE, HOLE_IN, HUD_H,
+                     PANEL_W, PASSABLE, PLATE, PLATE_D, RED, ROLL_DEG, SCREW,
+                     SIZE_KEY, STAR_PAR, STEEL, STEEL_D, STEEL_L, STEEL_O,
+                     STEEL_STYLE, SUB, TARGET_STYLE, TEXT, CELL_LN, W)
+from .graphics import (Button, _ellipsize, draw_star, load_font,
+                       make_background, make_ghost, make_gear, make_shadow)
+from .levels import (apply_slide, bfs_chain, find_slide, gen_level,
+                     is_connected, scrambled_from)
+from .sounds import Sounds
+from .utils import (_int_or, _pack_cells, _unpack_cells, _valid_daily,
+                    calc_stars, ease_out, fmt_time, load_records,
+                    plural_moves, plural_points, pol, save_records, win_points)
+
+
+class Game:
+    def __init__(self):
+        pygame.init()
+        pygame.display.set_icon(make_gear(32, GOLD_STYLE, 10))
+        self.win = pygame.display.set_mode((W, H), pygame.RESIZABLE)
+        self.screen = pygame.Surface((W, H))  # буфер фиксированного размера
+        pygame.display.set_caption("Шестерёнки — механическая головоломка")
+        self.clock = pygame.time.Clock()
+        self.scale, self.offx, self.offy = 1.0, 0.0, 0.0
+        self._fit()
+        self._fonts = {}
+        self.bg = make_background()
+        self.snd = Sounds()
+        self.data = load_records()
+        self.records = self.data.get("records", {})
+        # без numpy звуковой движок не поднялся — не делаем вид, что звук есть
+        self.snd.enabled = bool(self.data.get("sound", True)) and self.snd.ok
+        self.show_ghost = bool(self.data.get("ghost", True))
+        self.camp = self.data["campaign"]     # звёзды/рекорды/открытые уровни
+
+        self.mouse = (0, 0)
+        self.state = "menu"
+        self.menu_angle = 0.0
+        self.menu_sel = 0             # клавиатурный курсор меню
+        self.menu_gear_big = make_gear(84, GOLD_STYLE, 18)
+        self.menu_gear_small = make_gear(46, STEEL_STYLE, 12)
+
+        self.gear_cache = {}
+        self.shadow = make_shadow(GEAR_R + GEAR_TOOTH + 2)
+        self.shadow.set_alpha(80)
+        self.ring = pygame.Surface(((GEAR_R + GEAR_TOOTH + 9) * 2,) * 2, pygame.SRCALPHA)
+        pygame.draw.circle(self.ring, GLOW,
+                           (self.ring.get_width() // 2, self.ring.get_height() // 2),
+                           GEAR_R + GEAR_TOOTH + 5, 4)
+        self.ghost_img = make_ghost()
+
+        self.menu_buttons = self._menu_buttons()
+        self.hud_buttons = [
+            Button((W - 336, 14, 102, 36), "Меню", "menu", 18),
+            Button((W - 226, 14, 102, 36), "Заново", "restart", 18),
+            Button((W - 116, 14, 102, 36), "Новая", "new", 18),
+        ]
+        self.win_buttons = [
+            Button((W // 2 - 305, H - 106, 195, 50), "Заново (R)", "restart", 19),
+            Button((W // 2 - 97, H - 106, 195, 50), "Новая (N)", "new", 19),
+            Button((W // 2 + 111, H - 106, 195, 50), "Меню (Esc)", "menu", 19),
+        ]
+
+        self.grid = None
+        self.sparks = []
+        self.shake = 0.0
+        self.flash = None             # красная вспышка на запретном клике
+        self.chain = None
+        self.anim = None
+        self.fw_angle = 0.0
+        self.history = []
+        self.hint = None
+        self.tool_buttons = []
+        self.chain_len = 0
+        self.chain_goal = 1
+        self.chain_progress = 0
+        self.win_stars = 0
+        self.win_score = 0
+        self.new_record = False
+        self.daily = None
+        self.campaign_idx = None
+        self.camp_next = None
+        self.camp_prev_stars = 0
+        self.camp_new_unlock = False
+        self.camp_cards = []
+        self.camp_buttons = []
+        self.camp_sel = 0
+        self.puffs = []
+        self.smoke_t = 0.0
+        self.data.setdefault("stats", {"games": 0, "wins": 0})
+
+    # -------------------------------------------------------- шрифты/текст
+    def fonts(self, size, text, color=TEXT, bold=False):
+        key = (size, bold)
+        f = self._fonts.get(key)
+        if f is None:
+            f = load_font(size, bold)
+            self._fonts[key] = f
+        return f.render(text, True, color)
+
+    def _ctxt(self, s, size, text, color, center, bold=False):
+        img = self.fonts(size, text, color, bold)
+        s.blit(img, img.get_rect(center=center))
+
+    # ------------------------------------------------------------- уровни
+    def _setup_board(self, n):
+        """Геометрия доски под размер n и ряд чипов под ней."""
+        self.n = n
+        self.bx = (W - PANEL_W - 40 - n * CELL) // 2
+        self.by = (H - HUD_H - n * CELL) // 2 + HUD_H
+        self.fly_pos = (W - 165, self.by + CELL * 0.5)
+        self.fly_R = 78
+        self._make_tool_buttons()
+        self._make_hud_buttons()
+
+    def _make_hud_buttons(self):
+        """Третья кнопка HUD зависит от режима: в кампании это выбор уровней —
+        детерминированный уровень делает кнопку "Новая" клоном "Заново"."""
+        lab, act = (("Уровни", "campaign") if self.campaign_idx is not None
+                    else ("Новая", "new"))
+        self.hud_buttons = [
+            Button((W - 336, 14, 102, 36), "Меню", "menu", 18),
+            Button((W - 226, 14, 102, 36), "Заново", "restart", 18),
+            Button((W - 116, 14, 102, 36), lab, act, 18),
+        ]
+
+    def _begin_level(self, n):
+        """Общий сброс состояния перед началом партии (grid уже готов)."""
+        self.n = n
+        self.driver_pos = (n - 1, 0)
+        self.target_pos = (0, n - 1)
+        self.angles = {p: 0.0 for p in self.grid}
+        self.anim = None
+        self._pending_win = False
+        self.chain = None
+        self.history = []
+        self.hint = None
+        self._update_chain()
+        self.moves = 0
+        self.t0 = _time.time()
+        self.win_moves = 0
+        self.win_time = 0
+        self.win_score = 0
+        self.state = "play"
+        self.shake = 0.0
+        self.flash = None
+        self.sparks = []
+        self.puffs = []
+        self.smoke_t = 0.0
+        self.fw_angle = 0.0
+        self.snd.stop_whirr()
+        self._setup_board(n)
+
+    def new_level(self, diff, same=False, daily=None):
+        daily = _valid_daily(daily)   # мусорная дата — играем обычный уровень
+        if daily:
+            wd = _time.strptime(daily, "%Y-%m-%d").tm_wday
+            diff = ("easy", "normal", "hard")[wd % 3]
+        self.daily = daily
+        self.diff = diff
+        self.campaign_idx = None
+        self.camp_next = None
+        if self.diff not in DIFFS:       # None при мусорной дате — не падаем
+            self.diff = "normal"
+        d = DIFFS[self.diff]
+        n = d["n"]
+        rng = (random.Random("gear-daily-" + daily) if daily else random.Random())
+        if same and getattr(self, "solved_grid", None) and self.n == n:
+            solved = dict(self.solved_grid)
+        else:
+            solved = gen_level(n, d["fixed"], d["spare"], rng)
+        self.solved_grid = dict(solved)
+        self.grid = scrambled_from(solved, n, d["moves"], rng)
+        self._begin_level(n)
+        st = self.data.setdefault("stats", {"games": 0, "wins": 0})
+        if not same:
+            st["games"] += 1          # перезапуск — не "новая партия"
+        if diff:
+            self.data["last_diff"] = diff
+        self._save_state()
+
+    def start_campaign(self, idx):
+        """Детерминированный уровень кампании: одинаковый при каждом запуске."""
+        idx = max(0, min(len(CAMPAIGN_LEVELS) - 1, int(idx)))
+        lv = CAMPAIGN_LEVELS[idx]
+        self.daily = None
+        self.diff = SIZE_KEY[lv["n"]]
+        self.campaign_idx = idx
+        self.camp_next = None
+        rng = random.Random("gear-campaign-{}".format(idx))
+        solved = gen_level(lv["n"], lv["fixed"], lv["spare"], rng)
+        self.solved_grid = dict(solved)
+        self.grid = scrambled_from(solved, lv["n"], lv["moves"], rng)
+        self._begin_level(lv["n"])
+        st = self.data.setdefault("stats", {"games": 0, "wins": 0})
+        st["games"] += 1
+        self._save_state()
+
+    # --------------------------------------------------- служебные методы
+    def _sound_label(self):
+        """Метка чипа звука: честная, даже если numpy не установлен."""
+        if not self.snd.ok:
+            return "Звук: нет numpy"
+        return "Звук: {} · M".format("вкл" if self.snd.enabled else "выкл")
+
+    def _make_tool_buttons(self):
+        """Ряд кнопок-"чипов" под доской: подсказка, цель, звук, отмена."""
+        y = self.by + self.n * CELL + 30
+        labels = [("Подсказка · H", "hint", False), ("Цель · G", "ghost", False),
+                  (self._sound_label(), "sound", not self.snd.ok),
+                  ("Отмена · Z", "undo", False)]
+        w, gap = 178, 14
+        total = w * len(labels) + gap * (len(labels) - 1)
+        x0 = (W - total) // 2
+        self.tool_buttons = [Button((x0 + i * (w + gap), y, w, 30), lb, act, 17,
+                                    disabled=dis)
+                             for i, (lb, act, dis) in enumerate(labels)]
+
+    def _refresh_sound_chip(self):
+        for b in self.tool_buttons:
+            if b.action == "sound":
+                b.label = self._sound_label()
+
+    def _update_chain(self):
+        """Сколько шестерёнок сцеплено с мотором сейчас и сколько в сборке."""
+        comp = bfs_chain(self.grid, self.n, self.driver_pos)
+        self.chain_len = len(comp)
+        goal = bfs_chain(self.solved_grid, self.n, self.driver_pos)
+        self.chain_goal = len(goal)
+        # прогресс сборки: сцепленные клетки, где шестерёнка и должна стоять.
+        # Запасные шестерёнки вне решения не должны наполнять счётчик:
+        # иначе "Цепь: 7 / 7" и полный бар при разомкнутой цепи (счётчик лжёт,
+        # игрок думает, что игра сломана). До победы progress < goal всегда:
+        # если все клетки сборки сцеплены с мотором, цель уже в компоненте.
+        self.chain_progress = sum(1 for p in comp if p in goal)
+
+    def _undo(self):
+        if self.state != "play" or self.anim or not self.history:
+            self.snd.deny()
+            return
+        self.grid, self.angles, self.moves = self.history.pop()
+        self._pending_win = False
+        self.hint = None
+        self._update_chain()
+        self._save_state()               # отмена — тоже изменение партии
+        self.snd.click()
+
+    def _hint(self):
+        """Найти ход, который сильнее всего приближает цепь к выходу."""
+        if self.state != "play" or self.anim:
+            self.snd.deny()
+            return
+        best, best_key = None, None
+        for p, v in self.grid.items():
+            if v != "gear":
+                continue
+            pairs = find_slide(self.grid, self.n, p)
+            if not pairs:
+                continue
+            g2 = dict(self.grid)
+            apply_slide(g2, {}, pairs)
+            comp = bfs_chain(g2, self.n, self.driver_pos)
+            dist = min(abs(self.target_pos[0] - q[0]) + abs(self.target_pos[1] - q[1])
+                       for q in comp)
+            key = (1 if self.target_pos in comp else 0, len(comp), -dist)
+            if best_key is None or key > best_key:
+                best_key, best = key, p
+        if best is None:
+            self.snd.deny()
+            return
+        self.hint = dict(cell=best, t=2.8)
+        self.snd.click()
+
+    # ------------------------------------------- окно / сохранение / меню
+    def _fit(self, ww=None, wh=None):
+        """Масштаб и отступы для вписывания буфера в окно (letterbox)."""
+        if ww is None:
+            ww, wh = pygame.display.get_surface().get_size()
+        # защита от вырожденного окна (свернуто/0 px) — деление на ноль недопустимо
+        self.scale = max(0.05, min(ww / W, wh / H))
+        self.offx = (ww - W * self.scale) / 2.0
+        self.offy = (wh - H * self.scale) / 2.0
+
+    def _map_pos(self, pos):
+        sc = self.scale or 1.0
+        return (int((pos[0] - self.offx) / sc), int((pos[1] - self.offy) / sc))
+
+    def present(self):
+        """Буфер фиксированного размера → окно (с полосами при иной пропорции)."""
+        win = pygame.display.get_surface()
+        ww, wh = win.get_size()
+        if abs(self.scale - min(ww / W, wh / H)) > 1e-6:
+            self._fit(ww, wh)
+        if abs(self.scale - 1.0) < 1e-6 and abs(self.offx) < 1e-6 \
+                and abs(self.offy) < 1e-6:
+            win.blit(self.screen, (0, 0))
+        else:
+            tw = max(1, int(round(W * self.scale)))
+            th = max(1, int(round(H * self.scale)))
+            img = pygame.transform.smoothscale(self.screen, (tw, th))
+            win.fill((10, 13, 18))
+            win.blit(img, (int(self.offx), int(self.offy)))
+        pygame.display.flip()
+
+    def _menu_buttons(self):
+        labels = [("4×4 · лёгкая", ("diff", "easy")),
+                  ("5×5 · средняя", ("diff", "normal")),
+                  ("6×6 · сложная", ("diff", "hard")),
+                  ("Вызов дня", "daily"),
+                  ("Кампания", "campaign")]
+        w, gap = 200, 24
+        total = w * len(labels) + gap * (len(labels) - 1)
+        x0 = (W - total) // 2
+        btns = [Button((x0 + i * (w + gap), 468, w, 56), lb, act, 19)
+                for i, (lb, act) in enumerate(labels)]
+        sv = self.data.get("save")
+        # сохранение могло быть испорчено вручную (records-файл редактируют
+        # и ломают): кнопку "Продолжить" строим только для данных, которые
+        # реально можно продолжить — иначе TypeError/AttributeError на старте
+        # или мёртвая кнопка, которая ничего не делает
+        if isinstance(sv, dict):
+            n = sv.get("n")
+            if isinstance(n, int) and not isinstance(n, bool) and n in (4, 5, 6):
+                ci = sv.get("campaign")
+                if isinstance(ci, int) and not isinstance(ci, bool) \
+                        and 0 <= ci < len(CAMPAIGN_LEVELS):
+                    lab = "Продолжить · кампания {}".format(ci + 1)
+                else:
+                    mv = min(999999, _int_or(sv.get("moves", 0)))
+                    lab = "Продолжить · {}×{} · {} ход.".format(n, n, mv)
+                btns.append(Button((W - 324, 22, 300, 52), lab, "continue", 18))
+        return btns
+
+    def _save_state(self):
+        if self.state != "play" or self.grid is None:
+            return
+        self.data["save"] = dict(
+            diff=self.diff, daily=self.daily, n=self.n,
+            campaign=self.campaign_idx,
+            grid=_pack_cells(self.grid), solved=_pack_cells(self.solved_grid),
+            angles=_pack_cells({k: round(float(v), 1)
+                                for k, v in self.angles.items()}),
+            moves=self.moves, elapsed=round(_time.time() - self.t0, 1))
+        save_records(self.data)
+
+    def _load_save(self):
+        sv = self.data.get("save")
+        try:
+            n = int(sv["n"])
+            grid = _unpack_cells(sv["grid"])
+            solved = _unpack_cells(sv["solved"])
+            angles = {k: float(v)
+                      for k, v in _unpack_cells(sv["angles"]).items()}
+            if n not in (4, 5, 6) or len(grid) != n * n or len(solved) != n * n:
+                raise ValueError("битый сохранённый уровень")
+            if not any(v == "driver" for v in grid.values()) \
+                    or not any(v == "target" for v in grid.values()) \
+                    or not any(v == "driver" for v in solved.values()) \
+                    or not any(v == "target" for v in solved.values()):
+                raise ValueError("в сохранении нет мотора или выхода")
+            camp = sv.get("campaign")
+            if camp is not None:
+                camp = int(camp)
+                if not 0 <= camp < len(CAMPAIGN_LEVELS):
+                    raise ValueError("битый номер уровня кампании")
+            # счётчики тоже валидируем в try: мусор в файле не должен ронять игру
+            moves = max(0, int(sv.get("moves", 0)))
+            elapsed = max(0.0, min(float(sv.get("elapsed", 0.0)),
+                                   3599999.0))   # cap совпадает с fmt_time
+        except Exception:
+            self.data["save"] = None
+            save_records(self.data)
+            # кнопка "Продолжить" больше не имеет смысла — убираем её из меню
+            # сразу, чтобы она не висела мёртвой до первого действия в меню
+            self.menu_buttons = self._menu_buttons()
+            self.snd.deny()
+            return
+        diff = sv.get("diff", "normal")
+        self.diff = diff if diff in DIFFS else "normal"
+        if DIFFS[self.diff]["n"] != n:
+            # метка сложности и паритет звёзд должны совпадать с реальной доской
+            # (в файле diff могли править руками)
+            self.diff = SIZE_KEY[n]
+        self.daily = _valid_daily(sv.get("daily"))
+        self.campaign_idx = camp         # нормализованный int, не float/bool
+        self.camp_next = None
+        self.driver_pos = (n - 1, 0)      # мотор/выход: _load_save не проходит
+        self.target_pos = (0, n - 1)      # через _begin_level — нужны всегда
+        self.grid, self.solved_grid, self.angles = grid, solved, angles
+        self.anim = None
+        self._pending_win = False
+        self.chain = None
+        self.history = []
+        self.hint = None
+        self.moves = moves
+        self.t0 = _time.time() - elapsed
+        self.win_moves = 0
+        self.win_time = 0
+        self.win_score = 0
+        self.state = "play"
+        self.shake = 0.0
+        self.flash = None
+        self.sparks = []
+        self.puffs = []
+        self.smoke_t = 0.0
+        self.fw_angle = 0.0
+        self.snd.stop_whirr()
+        self._setup_board(n)
+        self._update_chain()
+        if is_connected(self.grid, n):
+            # партия была сохранена уже с замкнутой цепью (Esc во время
+            # победной анимации) — доигрываем победу, а не показываем
+            # собранный механизм с лампой "цепь разомкнута"
+            self._trigger_win()
+
+    # ------------------------------------------------------------- события
+    def handle_event(self, e):
+        if e.type == pygame.VIDEORESIZE:
+            self._fit(e.w, e.h)
+            return
+        if e.type in (pygame.MOUSEMOTION, pygame.MOUSEBUTTONDOWN,
+                      pygame.MOUSEBUTTONUP) and hasattr(e, "pos"):
+            e.pos = self._map_pos(e.pos)
+        if e.type == pygame.MOUSEMOTION:
+            self.mouse = e.pos
+        elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 3:
+            if self.state == "play":
+                self._undo()
+        elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+            self.mouse = e.pos
+            if self.state == "menu":
+                for i, b in enumerate(self.menu_buttons):
+                    if b.hit(e.pos):
+                        self.menu_sel = i      # курсор клавиатуры следует за мышью
+                        self._action(b.action)
+                        return
+            elif self.state == "play":
+                for b in self.hud_buttons + self.tool_buttons:
+                    if b.hit(e.pos):
+                        self._action(b.action)
+                        return
+                if self.anim:
+                    return
+                cell = self._cell_at(e.pos)
+                if not cell:
+                    return
+                v = self.grid.get(cell)
+                if v == "gear":
+                    pairs = find_slide(self.grid, self.n, cell)
+                    if pairs:
+                        self._do_slide(pairs)
+                    else:
+                        self.snd.deny()
+                        self._flash_cell(cell)      # визуальный отказ
+                elif v is not None:
+                    self.snd.deny()
+                    self._flash_cell(cell)          # закреплена намертво
+            elif self.state == "campaign":
+                for card in self.camp_cards:
+                    if card["rect"].collidepoint(e.pos):
+                        if card["locked"]:
+                            self.snd.deny()
+                            self._flash_rect(card["rect"], 14)
+                        else:
+                            self._action(("camp", card["idx"]))
+                        return
+                for b in self.camp_buttons:
+                    if b.hit(e.pos):
+                        self._action(b.action)
+                        return
+            elif self.state == "win":
+                for b in self.win_buttons + self.hud_buttons:
+                    if b.hit(e.pos):
+                        self._action(b.action)
+                        return
+        elif e.type == pygame.KEYDOWN:
+            u = (getattr(e, "unicode", "") or "").lower()
+            # F11 в любой раскладке; латинская F — только если это точно "f"
+            # (в русской раскладке клавиша F — это буква "а", и полный экран
+            # не должен включаться при наборе текста)
+            if e.key == pygame.K_F11 or (e.key == pygame.K_f and u == "f"):
+                pygame.display.toggle_fullscreen()
+                self._fit()
+            elif e.key == pygame.K_ESCAPE:
+                if self.state == "win" and self.campaign_idx is not None:
+                    self._action("campaign")   # Esc — к выбору уровней кампании
+                elif self.state in ("play", "win", "campaign"):
+                    self._action("menu")
+            elif self.state == "campaign":
+                unl = self.camp["unlocked"]
+                self.camp_sel = max(0, min(unl - 1, self.camp_sel))
+                moved = None
+                if e.key == pygame.K_m or u == "ь":
+                    self._action("sound")          # звук и на этом экране
+                elif e.key == pygame.K_LEFT:
+                    moved = max(0, self.camp_sel - 1)
+                elif e.key == pygame.K_RIGHT:
+                    moved = min(unl - 1, self.camp_sel + 1)
+                elif e.key == pygame.K_UP:
+                    moved = max(0, self.camp_sel - 4)
+                elif e.key == pygame.K_DOWN:
+                    moved = min(unl - 1, self.camp_sel + 4)
+                elif e.key == pygame.K_HOME:
+                    moved = 0
+                elif e.key == pygame.K_END:
+                    moved = unl - 1
+                elif u and u in "0123456789":   # не isdigit: "²" сломал бы int();
+                    # и обязательно без пустой строки — "" входит в любую строку
+                    moved = 9 if u == "0" else int(u) - 1
+                if moved is not None:
+                    if 0 <= moved < unl:
+                        if moved != self.camp_sel:
+                            self.camp_sel = moved
+                            self.snd.click()
+                    else:
+                        self.snd.deny()
+                elif e.key in (pygame.K_RETURN, pygame.K_KP_ENTER,
+                               pygame.K_SPACE):
+                    if self.camp_sel < unl:
+                        self._action(("camp", self.camp_sel))
+                    else:
+                        self.snd.deny()
+            elif self.state == "menu":
+                # клавиатурная навигация: стрелки/Home/End — выбор,
+                # Enter/пробел — пуск выбранного режима, C — продолжить
+                nbtn = len(self.menu_buttons)
+                self.menu_sel = max(0, min(nbtn - 1, self.menu_sel))
+                moved = None
+                if e.key in (pygame.K_LEFT, pygame.K_UP):
+                    moved = self.menu_sel - 1
+                elif e.key in (pygame.K_RIGHT, pygame.K_DOWN):
+                    moved = self.menu_sel + 1
+                elif e.key == pygame.K_HOME:
+                    moved = 0
+                elif e.key == pygame.K_END:
+                    moved = nbtn - 1
+                if moved is not None:
+                    if 0 <= moved < nbtn:
+                        self.menu_sel = moved
+                        self.snd.click()
+                    else:
+                        self.snd.deny()
+                elif e.key in (pygame.K_RETURN, pygame.K_KP_ENTER,
+                               pygame.K_SPACE):
+                    self.snd.click()
+                    self._action(self.menu_buttons[self.menu_sel].action)
+                elif (e.key == pygame.K_c or u == "с") \
+                        and self.data.get("save"):
+                    self._action("continue")
+                elif e.key == pygame.K_m or u == "ь":
+                    self._action("sound")
+            elif self.state == "play" and (e.key == pygame.K_z or u == "я"):
+                self._action("undo")
+            elif self.state == "play" and (e.key == pygame.K_h or u == "р"):
+                self._action("hint")
+            elif self.state == "play" and (e.key == pygame.K_g or u == "п"):
+                self._action("ghost")
+            elif self.state in ("play", "win") and (e.key == pygame.K_r or u == "к"):
+                self._action("restart")
+            elif self.state in ("play", "win") and (e.key == pygame.K_n or u == "т"):
+                self._action("new")
+            elif e.key == pygame.K_m or u == "ь":
+                self._action("sound")
+
+    def _action(self, act):
+        if isinstance(act, tuple) and act[0] == "diff":
+            self.new_level(act[1])
+        elif isinstance(act, tuple) and act[0] == "camp":
+            self.start_campaign(act[1])
+        elif act == "restart":
+            if self.campaign_idx is not None:
+                self.start_campaign(self.campaign_idx)
+            else:
+                self.new_level(self.diff, same=True, daily=self.daily)
+        elif act == "new":
+            if self.campaign_idx is not None:
+                # кампания: после победы — следующий уровень, иначе заново
+                if self.state == "win" and self.camp_next is not None:
+                    self.start_campaign(self.camp_next)
+                else:
+                    self.start_campaign(self.campaign_idx)
+            else:
+                self.new_level(self.diff, daily=self.daily)
+        elif act == "daily":
+            self.new_level(None, daily=_time.strftime("%Y-%m-%d"))
+        elif act == "continue":
+            self._load_save()
+        elif act == "campaign":
+            self.snd.stop_whirr()      # вышли с экрана победы — гул не нужен
+            self.state = "campaign"
+            self.flash = None
+            self.camp_cards = self._campaign_cards()
+            # выбор по умолчанию: первый непройденный из открытых уровней
+            unl = self.camp["unlocked"]
+            sel = unl - 1
+            for i in range(unl):
+                if self.camp["best"][i] is None:
+                    sel = i
+                    break
+            self.camp_sel = max(0, min(unl - 1, sel))
+            self.camp_buttons = [Button((W // 2 - 105, 736, 210, 50),
+                                        "Меню (Esc)", "menu", 19)]
+        elif act == "undo":
+            self._undo()
+        elif act == "hint":
+            self._hint()
+        elif act == "ghost":
+            self.show_ghost = not self.show_ghost
+            self.data["ghost"] = self.show_ghost
+            save_records(self.data)
+            self.snd.click()
+        elif act == "sound":
+            if not self.snd.ok:
+                # без numpy звук невозможен: чип неактивен, а клик — красная
+                # вспышка вместо бесполезного переключения
+                if self.state == "play":
+                    for b in self.tool_buttons:
+                        if b.action == "sound":
+                            self._flash_rect(b.rect, 10)
+                return
+            enabled = self.snd.toggle()
+            self.data["sound"] = enabled
+            save_records(self.data)
+            self._refresh_sound_chip()
+            if enabled and self.state == "win":
+                # тот же тон, что звучал при победе, а не дефолтные 90 Гц
+                self.snd.start_whirr(getattr(self, "_win_hz", 90))
+            self.snd.click()
+        elif act == "menu":
+            self._save_state()
+            self.snd.stop_whirr()
+            self.flash = None
+            self.state = "menu"
+            self.menu_buttons = self._menu_buttons()
+
+    def _flash_rect(self, rect, radius=12):
+        """Красная вспышка на прямоугольнике: клик в запретное место."""
+        self.flash = dict(rect=rect.copy(), t=0.45, life=0.45, col=RED,
+                          radius=radius)
+
+    def _flash_cell(self, cell):
+        """Вспышка на клетке доски (закреплённая/неподвижная шестерёнка)."""
+        self._flash_rect(pygame.Rect(int(self.bx + cell[1] * CELL) + 3,
+                                     int(self.by + cell[0] * CELL) + 3,
+                                     CELL - 6, CELL - 6))
+
+    def _cell_at(self, pos):
+        if self.grid is None:
+            return None
+        c = int((pos[0] - self.bx) // CELL)
+        r = int((pos[1] - self.by) // CELL)
+        if 0 <= r < self.n and 0 <= c < self.n:
+            return (r, c)
+        return None
+
+    def _do_slide(self, pairs):
+        self.history.append((dict(self.grid), dict(self.angles), self.moves))
+        if len(self.history) > 400:
+            del self.history[0]
+        apply_slide(self.grid, self.angles, pairs)
+        self.moves += 1
+        self.hint = None
+        src, dst = pairs[0]
+        sign = 1.0 if (dst[1] - src[1]) + (dst[0] - src[0]) > 0 else -1.0
+        self.anim = dict(pairs=pairs, t=0.0, dur=90 + 30 * len(pairs),
+                         roll_map={d: sign for _, d in pairs})
+        self.snd.slide(len(pairs))
+        self._update_chain()
+        self._pending_win = is_connected(self.grid, self.n)
+        self._save_state()               # автосохранение после каждого хода
+
+    def _trigger_win(self):
+        self.state = "win"
+        self.t_win = _time.time()
+        self.chain = bfs_chain(self.grid, self.n, self.driver_pos)
+        self.win_moves = self.moves
+        self.win_time = _time.time() - self.t0
+        self.win_stars = calc_stars(self.diff, self.win_moves)
+        self.camp_prev_stars = 0
+        self.camp_new_unlock = False
+        if self.campaign_idx is not None:
+            # ---- прогресс кампании: звёзды, лучшее число ходов, открытие
+            i = self.campaign_idx
+            self.camp_prev_stars = self.camp["stars"][i]
+            if self.win_stars > self.camp["stars"][i]:
+                self.camp["stars"][i] = self.win_stars
+            best = self.camp["best"][i]
+            prev_pts = win_points(self.diff, best, campaign=True) \
+                if best is not None else 0
+            if best is None or self.win_moves < best:
+                self.camp["best"][i] = self.win_moves
+            if self.camp["unlocked"] < i + 2 and i + 1 < len(CAMPAIGN_LEVELS):
+                self.camp["unlocked"] = i + 2
+                self.camp_new_unlock = True
+            self.camp_next = i + 1 if i + 1 < len(CAMPAIGN_LEVELS) else None
+            self.data["campaign"] = self.camp
+            self.win_score = max(0, win_points(self.diff, self.win_moves,
+                                               campaign=True) - prev_pts)
+            self.win_buttons = [
+                Button((W // 2 - 305, H - 106, 195, 50), "Заново (R)",
+                       "restart", 19),
+                Button((W // 2 - 97, H - 106, 195, 50),
+                       "Дальше (N)" if self.camp_next is not None
+                       else "Ещё раз (N)", "new", 19),
+                Button((W // 2 + 111, H - 106, 195, 50),
+                       "Уровни (Esc)", "campaign", 19),
+            ]
+        else:
+            # после кампании кнопки победы могли остаться "кампанскими" —
+            # для свободной игры/вызова дня всегда строим свои
+            self.win_buttons = [
+                Button((W // 2 - 305, H - 106, 195, 50), "Заново (R)",
+                       "restart", 19),
+                Button((W // 2 - 97, H - 106, 195, 50), "Новая (N)", "new", 19),
+                Button((W // 2 + 111, H - 106, 195, 50), "Меню (Esc)",
+                       "menu", 19),
+            ]
+            today = _time.strftime("%Y-%m-%d")
+            rk = "daily" if self.daily else self.diff
+            rec = self.records.get(rk)
+            if rk == "daily" and rec and rec.get("date") != today:
+                rec = None
+            self.new_record = (rec is None or self.win_moves < rec["moves"]
+                               or (self.win_moves == rec["moves"]
+                                   and self.win_time < rec["time"]))
+            if self.new_record:
+                entry = dict(moves=self.win_moves, time=round(self.win_time, 1))
+                if rk == "daily":
+                    entry["date"] = today
+                self.records[rk] = entry
+                self.data["records"] = self.records
+            pts = win_points(self.diff, self.win_moves, daily=bool(self.daily))
+            prev_pts = win_points(self.diff, rec["moves"],
+                                  daily=bool(self.daily)) if rec else 0
+            self.win_score = max(0, pts - prev_pts)
+        self.data["score"] = self.data.get("score", 0) + self.win_score
+        st = self.data.setdefault("stats", {"games": 0, "wins": 0})
+        st["wins"] += 1
+        self.data["save"] = None          # партия завершена — продолжать нечего
+        save_records(self.data)
+        for p, d in self.chain.items():
+            self.angles[p] = self.angles.get(p, 0.0) + (d % 2) * 15.0
+        self.snd.win()
+        self._win_hz = 70 + 5 * min(8, self.chain_len)   # тон гула — по цепи
+        self.snd.start_whirr(self._win_hz)
+        self.shake = 0.6
+        fx, fy = self.fly_pos
+        self.sparks = []
+        for _ in range(48):
+            if random.random() < 0.6:
+                a = random.uniform(0, 2 * math.pi)
+                rr = random.uniform(20, self.fly_R)
+                x, y = fx + rr * math.cos(a), fy + rr * math.sin(a)
+            else:
+                tx = self.bx + (self.n - 1) * CELL + CELL / 2
+                ty = self.by + CELL / 2
+                x, y = tx + random.uniform(-20, 20), ty + random.uniform(-20, 20)
+            sp = random.uniform(90, 330)
+            ang = random.uniform(-math.pi, 0)
+            life = random.uniform(0.7, 1.5)
+            self.sparks.append(dict(
+                x=x, y=y, vx=math.cos(ang) * sp, vy=math.sin(ang) * sp - 120,
+                life=life, life0=life, r=random.uniform(2, 4.5),
+                col=random.choice((GOLD_L, GOLD, STEEL_L))))
+
+    # ------------------------------------------------------------- обновление
+    def update(self, dt):
+        self.mouse = self._map_pos(pygame.mouse.get_pos())
+        if self.flash:
+            self.flash["t"] -= dt
+            if self.flash["t"] <= 0:
+                self.flash = None
+        if self.state == "menu":
+            self.menu_angle = (self.menu_angle + 24 * dt) % 360
+            return
+        if self.state == "campaign":
+            return
+        if self.hint:
+            self.hint["t"] -= dt
+            if self.hint["t"] <= 0:
+                self.hint = None
+        now = _time.time()
+        if self.anim:
+            self.anim["t"] += dt * 1000
+            if self.anim["t"] >= self.anim["dur"]:
+                for dst, sign in self.anim["roll_map"].items():
+                    self.angles[dst] = self.angles.get(dst, 0.0) + sign * ROLL_DEG
+                self.anim = None
+                if self._pending_win:
+                    self._trigger_win()
+        if self.state == "play" and not self.anim:
+            # мотор "пытается" крутиться — шестерёнка слегка дёргается
+            self.angles[self.driver_pos] = 10 * math.sin(now * 3)
+        if self.state == "win":
+            k = min(1.0, (now - self.t_win))          # плавный разгон
+            w = 84 * (0.25 + 0.75 * k)
+            for p, d in self.chain.items():
+                dr = 1.0 if d % 2 == 0 else -1.0
+                self.angles[p] = self.angles.get(p, 0.0) + dr * w * dt
+            self.fw_angle = (self.fw_angle + 210 * k * dt) % 360
+            # мотор "дымит" — механизм усердно работает
+            self.smoke_t -= dt
+            if self.smoke_t <= 0 and len(self.puffs) < 40:
+                self.smoke_t = 0.22
+                mx = self.bx + CELL * 0.5 - 66
+                my = self.by + (self.n - 1) * CELL + CELL * 0.5 - 36
+                self.puffs.append(dict(
+                    x=mx + random.uniform(-7, 7), y=my,
+                    vx=random.uniform(-9, 9), vy=random.uniform(-48, -30),
+                    r0=random.uniform(5, 9), t=0.0,
+                    life=random.uniform(1.2, 1.9)))
+        self.shake = max(0.0, self.shake - dt * 1.6)
+        for pf in self.puffs:
+            pf["t"] += dt
+            pf["x"] += pf["vx"] * dt
+            pf["y"] += pf["vy"] * dt
+        self.puffs = [pf for pf in self.puffs if pf["t"] < pf["life"]]
+        for sp in self.sparks:
+            sp["x"] += sp["vx"] * dt
+            sp["y"] += sp["vy"] * dt
+            sp["vy"] += 460 * dt
+            sp["life"] -= dt
+        self.sparks = [s for s in self.sparks if s["life"] > 0]
+
+    # ------------------------------------------------------------- отрисовка
+    def draw(self):
+        s = self.screen
+        s.blit(self.bg, (0, 0))
+        if self.state == "menu":
+            self._draw_menu(s)
+        elif self.state == "campaign":
+            self._draw_campaign(s)
+        else:
+            self._draw_play(s)
+            if self.state == "win":
+                self._draw_win(s)
+
+    def _draw_menu(self, s):
+        # логотип: две сцепленные шестерёнки
+        cx, cy = W // 2, 190
+        img_b = pygame.transform.rotate(self.menu_gear_big, self.menu_angle)
+        s.blit(img_b, img_b.get_rect(center=(cx, cy)))
+        img_s = pygame.transform.rotate(self.menu_gear_small, -self.menu_angle * 1.83 + 15)
+        s.blit(img_s, img_s.get_rect(center=(cx - 143, cy)))
+        self._ctxt(s, 64, "ШЕСТЕРЁНКИ", GOLD_L, (W // 2, 322), bold=True)
+        self._ctxt(s, 22, "скользящая головоломка с шестерёнками в духе Lost in Play",
+                   SUB, (W // 2, 372))
+        self._ctxt(s, 20, "Выбери размер доски и собери механизм:", TEXT, (W // 2, 428))
+        today = _time.strftime("%Y-%m-%d")
+        sel_i = min(self.menu_sel, len(self.menu_buttons) - 1)
+        for bi, b in enumerate(self.menu_buttons):
+            if bi == sel_i:
+                # клавиатурный курсор меню — золотая рамка вокруг кнопки
+                pygame.draw.rect(s, GOLD_L, b.rect.inflate(8, 8), 2,
+                                 border_radius=14)
+            b.draw(s, self.mouse, self.fonts)
+            txt = None
+            if b.action == "daily":
+                rec = self.records.get("daily")
+                txt = ("рекорд дня: {} {} · {}".format(
+                            rec["moves"], plural_moves(rec["moves"]),
+                            fmt_time(rec["time"]))
+                       if rec and rec.get("date") == today
+                       else "новая задача ежедневно")
+            elif isinstance(b.action, tuple):
+                rec = self.records.get(b.action[1])
+                txt = "рекорд: {} {} · {}".format(
+                    rec["moves"], plural_moves(rec["moves"]),
+                    fmt_time(rec["time"])) if rec else "рекорда пока нет"
+            elif b.action == "campaign":
+                stars = sum(self.camp["stars"])
+                txt = "звёзды: {} / {}".format(stars, 3 * len(CAMPAIGN_LEVELS))
+            if txt:
+                # подпись центрируется под кнопкой, а центры соседей отстоят
+                # на 224 px (w=200 + gap=24): сумма половин ширин двух соседних
+                # подписей не должна превышать шаг. Кап 212 px гарантирует
+                # зазор даже для двух максимально длинных подписей; вместо
+                # уродливых точек жертвуем временем (ходы — главная метрика)
+                if self.fonts(15, txt, SUB).get_width() > 212:
+                    txt = txt.rsplit(" · ", 1)[0]
+                txt = _ellipsize(txt, 15, 212, self.fonts)   # страховка
+                self._ctxt(s, 15, txt, SUB,
+                           (b.rect.centerx, b.rect.bottom + 20))
+
+        box = pygame.Rect(W // 2 - 390, 566, 780, 232)
+        pygame.draw.rect(s, (26, 32, 42), box, border_radius=14)
+        pygame.draw.rect(s, CELL_LN, box, 2, border_radius=14)
+        self._ctxt(s, 22, "Как играть", GOLD_L, (W // 2, 592), bold=True)
+        lines = [
+            "1. Кликни по золотой шестерёнке у пустой клетки — она перекатится в неё.",
+            "2. Шестерёнки в одном ряду с пустой клеткой сдвигаются всем рядом сразу.",
+            "3. Серые шестерёнки с винтами закреплены намертво — их не сдвинуть.",
+            "4. Собери непрерывную цепь от мотора до выхода с маховиком.",
+            "5. Пунктирные контуры — где шестерёнки должны стоять в итоге (G).",
+            "6. Цепь замкнётся — и механизм закрутится: маховик, поршень, лампа!",
+        ]
+        for i, line in enumerate(lines):
+            img = self.fonts(18, line, TEXT)
+            s.blit(img, (W // 2 - 368, 612 + i * 31))
+        st = self.data.get("stats", {})
+        stat_line = _ellipsize(
+            "Очки: {}   ·   Уровней начато: {}   ·   Побед: {}".format(
+                self.data.get("score", 0), st.get("games", 0), st.get("wins", 0)),
+            15, W - 40, self.fonts)   # счёт из рук может быть гигантским
+        self._ctxt(s, 15, stat_line, SUB, (W // 2, H - 50))
+        self._ctxt(s, 16, "←→ — выбор · Enter — старт · Z / ПКМ — отмена · "
+                          "H — подсказка · G — цель · M — звук · F11 — экран · "
+                          "N — новая · Esc — меню",
+                   SUB, (W // 2, H - 26))
+
+    # ----------------------------------------------------- экран кампании
+    def _campaign_cards(self):
+        """Прямоугольники карточек уровней кампании (4 колонки × 3 ряда)."""
+        cw, ch, gap = 250, 168, 22
+        cols = 4
+        x0 = (W - cols * cw - (cols - 1) * gap) // 2
+        y0 = 176
+        cards = []
+        for i in range(len(CAMPAIGN_LEVELS)):
+            r, c = divmod(i, cols)
+            rect = pygame.Rect(x0 + c * (cw + gap), y0 + r * (ch + 22), cw, ch)
+            cards.append(dict(rect=rect, idx=i,
+                              locked=i >= self.camp["unlocked"]))
+        return cards
+
+    def _draw_campaign(self, s):
+        self._ctxt(s, 40, "КАМПАНИЯ", GOLD_L, (W // 2, 84), bold=True)
+        stars = sum(self.camp["stars"])
+        done = sum(1 for x in self.camp["best"] if x is not None)
+        hdr = "Звёзды: {} / {}   ·   Машин собрано: {} из {}   ·   Очки: {}".format(
+            stars, 3 * len(CAMPAIGN_LEVELS), done, len(CAMPAIGN_LEVELS),
+            self.data.get("score", 0))
+        self._ctxt(s, 18, _ellipsize(hdr, 18, W - 60, self.fonts),
+                   SUB, (W // 2, 128))
+        sel = min(self.camp_sel, self.camp["unlocked"] - 1)
+        for card in self.camp_cards:
+            rect, i, locked = card["rect"], card["idx"], card["locked"]
+            lv = CAMPAIGN_LEVELS[i]
+            hov = not locked and rect.collidepoint(self.mouse)
+            body = (BTN_H if hov else (48, 56, 72)) if not locked \
+                else (30, 35, 44)
+            pygame.draw.rect(s, body, rect, border_radius=14)
+            pygame.draw.rect(s, STEEL_D if not locked else CELL_LN,
+                             rect, 2, border_radius=14)
+            if i == sel and not locked:
+                pygame.draw.rect(s, GOLD_L, rect.inflate(8, 8), 3,
+                                 border_radius=18)
+            if locked:
+                # замо́к
+                lx, ly = rect.centerx, rect.centery - 6
+                pygame.draw.rect(s, SUB, (lx - 17, ly - 2, 34, 27),
+                                 border_radius=5)
+                pygame.draw.arc(s, SUB, (lx - 11, ly - 21, 22, 26),
+                                0, math.pi, 3)
+                self._ctxt(s, 16, "Уровень {}".format(i + 1),
+                           (110, 118, 130), (rect.centerx, ly + 40))
+                self._ctxt(s, 15, "закрыто", (90, 98, 110),
+                           (rect.centerx, rect.bottom - 24))
+                continue
+            self._ctxt(s, 16, "УРОВЕНЬ {}".format(i + 1), SUB,
+                       (rect.centerx, rect.top + 24))
+            self._ctxt(s, 21, lv["name"],
+                       GOLD_L if self.camp["stars"][i] else TEXT,
+                       (rect.centerx, rect.top + 52), bold=True)
+            self._ctxt(s, 15, "{}×{} · закреплено: {}".format(
+                lv["n"], lv["n"], lv["fixed"]), SUB,
+                (rect.centerx, rect.top + 80))
+            for k in range(3):
+                col = GOLD_L if k < self.camp["stars"][i] else (66, 74, 88)
+                draw_star(s, (rect.centerx - 34 + k * 34, rect.top + 112),
+                          11, col)
+            best = self.camp["best"][i]
+            line = "лучшее: {} {}".format(best, plural_moves(best)) \
+                if best is not None else "не пройден"
+            self._ctxt(s, 15, line, TEXT if best is not None else (120, 128, 140),
+                       (rect.centerx, rect.bottom - 22))
+        for b in self.camp_buttons:
+            b.draw(s, self.mouse, self.fonts)
+        self._draw_flash(s)
+        self._ctxt(s, 15, "←→↑↓ — выбор · Enter — играть · 1–9, 0 — уровень · "
+                          "M — звук · Esc — меню", SUB, (W // 2, 822))
+
+    def _draw_play(self, s):
+        now = _time.time()
+        jx = jy = 0
+        if self.shake > 0:
+            jx = 6 * self.shake * math.sin(now * 67)
+            jy = 4 * self.shake * math.sin(now * 53 + 1)
+        ox, oy = self.bx + jx, self.by + jy
+        self._draw_board(s, ox, oy)
+        self._draw_machinery(s, ox, oy, now)
+        self._draw_gears(s, ox, oy, now)
+        self._draw_smoke(s)
+        for sp in self.sparks:
+            k = max(0.0, sp["life"] / sp["life0"])
+            r = max(1, int(sp["r"] * (0.5 + k)))
+            pygame.draw.circle(s, sp["col"], (int(sp["x"]), int(sp["y"])), r)
+        self._draw_hover(s, ox, oy)
+        self._draw_hud(s)
+        if self.state == "play":
+            self._ctxt(s, 18,
+                       "Цель: собери непрерывную цепь от МОТОРА до ВЫХОДА"
+                       "   ·   3 звезды: ≤{} ходов".format(
+                           STAR_PAR[self.diff][0]),
+                       SUB, (int(self.bx + self.n * CELL / 2), self.by - 26))
+            for b in self.tool_buttons:
+                b.draw(s, self.mouse, self.fonts)
+            if self.hint:
+                a = 0.5 + 0.5 * math.sin(now * 9)
+                rect = pygame.Rect(int(ox + self.hint["cell"][1] * CELL) + 3,
+                                   int(oy + self.hint["cell"][0] * CELL) + 3,
+                                   CELL - 6, CELL - 6)
+                pygame.draw.rect(s, GOLD_L, rect, max(2, int(2 + 3 * a)),
+                                 border_radius=12)
+                # стрелка направления — как при наведении: подсказка показывает
+                # не только какую шестерёнку, но и куда её катить
+                self._draw_move_arrow(s, ox, oy, self.hint["cell"])
+        self._draw_flash(s)
+
+    def _draw_board(self, s, ox, oy):
+        n = self.n
+        pr = pygame.Rect(int(ox) - 16, int(oy) - 16, n * CELL + 32, n * CELL + 32)
+        pygame.draw.rect(s, PLATE, pr, border_radius=18)
+        pygame.draw.rect(s, PLATE_D, pr, 4, border_radius=18)
+        for cx, cy in ((pr.left + 20, pr.top + 20), (pr.right - 20, pr.top + 20),
+                       (pr.left + 20, pr.bottom - 20), (pr.right - 20, pr.bottom - 20)):
+            pygame.draw.circle(s, STEEL_D, (cx, cy), 7)
+            pygame.draw.circle(s, SCREW, (cx, cy), 4)
+            pygame.draw.line(s, (40, 46, 54), (cx - 4, cy - 3), (cx + 4, cy + 3), 2)
+        for r in range(n):
+            for c in range(n):
+                rect = pygame.Rect(int(ox + c * CELL) + 3, int(oy + r * CELL) + 3,
+                                   CELL - 6, CELL - 6)
+                if self.grid.get((r, c)) is None:
+                    pygame.draw.rect(s, HOLE, rect, border_radius=12)
+                    pygame.draw.rect(s, HOLE_IN, rect.inflate(-14, -14), border_radius=9)
+                else:
+                    pygame.draw.rect(s, CELL_BG, rect, border_radius=12)
+                pygame.draw.rect(s, CELL_LN, rect, 2, border_radius=12)
+
+    def _draw_machinery(self, s, ox, oy, now):
+        n = self.n
+        spin = self.state == "win"
+        # ------- ВЫХОД: ремень, шкив, маховик, поршень, лампа
+        tx = ox + n * CELL
+        ty = oy + CELL * 0.5
+        fx, fy = self.fly_pos
+        R = self.fly_R
+        x0, x1 = tx + 4, fx - R + 6
+        if x1 > x0 + 8:
+            # тёмно-резиновый, но видимая на фоне лента (23,27,35 сливалась с фоном
+            # — в покое механизм выглядел оборванным)
+            for yy in (ty - 11, ty + 11):
+                pygame.draw.line(s, (54, 62, 76), (x0, yy), (x1, yy), 7)
+                pygame.draw.line(s, (35, 41, 51), (x0, yy - 3), (x1, yy - 3), 1)
+            if spin:
+                step = 24
+                xx = x0 + (self.fw_angle * 1.4) % step
+                while xx < x1:
+                    for yy in (ty - 11, ty + 11):
+                        pygame.draw.line(s, (96, 106, 120),
+                                         (xx, yy - 3), (xx + 7, yy + 3), 3)
+                    xx += step
+            pygame.draw.circle(s, STEEL_D, (int(tx + 2), int(ty)), 15)
+            pygame.draw.circle(s, STEEL, (int(tx + 2), int(ty)), 8)
+        # маховик
+        pygame.draw.circle(s, STEEL_O, (int(fx), int(fy)), R + 6)
+        pygame.draw.circle(s, STEEL_D, (int(fx), int(fy)), R)
+        pygame.draw.circle(s, STEEL, (int(fx), int(fy)), R - 14)
+        a = math.radians(self.fw_angle)
+        for i in range(6):
+            sa = a + i * math.pi / 3
+            x2, y2 = pol(fx, fy, R - 16, sa)
+            pygame.draw.line(s, STEEL_D, (int(fx), int(fy)), (int(x2), int(y2)), 7)
+        pygame.draw.circle(s, STEEL_D, (int(fx), int(fy)), 16)
+        pygame.draw.circle(s, HOLE, (int(fx), int(fy)), 6)
+        # поршень
+        crank = pol(fx, fy, R * 0.55, a + math.pi / 2)
+        y_top = fy + R + 22
+        py_head = y_top + 26 + 18 * math.sin(a)
+        pygame.draw.line(s, STEEL_D, (int(crank[0]), int(crank[1])), (int(fx), int(py_head)), 6)
+        pygame.draw.rect(s, PLATE_D, (int(fx) - 20, int(y_top) + 14, 40, 52), border_radius=6)
+        pygame.draw.rect(s, CELL_LN, (int(fx) - 20, int(y_top) + 14, 40, 52), 2, border_radius=6)
+        pygame.draw.rect(s, STEEL, (int(fx) - 15, int(py_head), 30, 12), border_radius=3)
+        # лампа-индикатор "ВЫХОД" (панель справа сверху)
+        lamp_x, lamp_y = W - 92, 112
+        pygame.draw.line(s, CELL_LN, (int(fx + 30), int(fy - R - 10)),
+                         (lamp_x, lamp_y - 14), 2)
+        tag = pygame.Surface((152, 128), pygame.SRCALPHA)
+        pygame.draw.rect(tag, (16, 21, 30, 195), tag.get_rect(), border_radius=12)
+        pygame.draw.rect(tag, (70, 80, 96, 160), tag.get_rect(), 1, border_radius=12)
+        s.blit(tag, (lamp_x - 76, 62))
+        col = GREEN if spin else RED
+        glow = 90 + 50 * math.sin(now * (6 if spin else 2))
+        for rr, aa in ((22, int(glow * 0.22)), (16, int(glow * 0.45))):
+            g = pygame.Surface((rr * 2, rr * 2), pygame.SRCALPHA)
+            pygame.draw.circle(g, col, (rr, rr), rr)
+            g.set_alpha(max(0, aa))
+            s.blit(g, (lamp_x - rr, lamp_y - rr))
+        pygame.draw.circle(s, col, (lamp_x, lamp_y), 11)
+        pygame.draw.circle(s, STEEL_O, (lamp_x, lamp_y), 11, 2)
+        self._ctxt(s, 20, "ВЫХОД", TEXT, (lamp_x, lamp_y - 32), bold=True)
+        status = "цепь замкнута!" if spin else "цепь разомкнута"
+        self._ctxt(s, 16, status, GREEN if spin else SUB, (lamp_x, lamp_y + 28))
+        total = max(1, self.chain_goal)
+        frac = 1.0 if spin else min(1.0, self.chain_progress / total)
+        shown = self.chain_goal if spin else self.chain_progress
+        self._ctxt(s, 15, "Цепь: {} / {}".format(shown, total), SUB, (lamp_x, lamp_y + 46))
+        bar = pygame.Rect(lamp_x - 60, lamp_y + 56, 120, 8)
+        pygame.draw.rect(s, HOLE, bar, border_radius=4)
+        if frac > 0:
+            fill = bar.copy()
+            fill.width = max(6, int(bar.width * frac))
+            pygame.draw.rect(s, GREEN if spin else GOLD, fill, border_radius=4)
+        # ------- МОТОР
+        dx = ox + CELL * 0.5
+        dy = oy + (n - 1) * CELL + CELL * 0.5
+        vib = math.sin(now * 40) * 2 if spin else 0
+        bx0 = dx - 98 + vib
+        pygame.draw.rect(s, PLATE_D, (int(bx0), int(dy - 32 + vib * 0.5), 64, 64), border_radius=8)
+        pygame.draw.rect(s, CELL_LN, (int(bx0), int(dy - 32 + vib * 0.5), 64, 64), 2, border_radius=8)
+        for i in range(3):
+            yy = dy - 20 + i * 16 + vib * 0.5
+            pygame.draw.line(s, CELL_LN, (bx0 + 10, yy), (bx0 + 54, yy), 3)
+        pygame.draw.line(s, STEEL_D, (int(bx0 + 64), int(dy)), (int(dx + 6), int(dy)), 10)
+        self._ctxt(s, 18, "МОТОР", SUB, (bx0 + 32, dy + 50))
+
+    def _draw_smoke(self, s):
+        c1, c2 = (112, 120, 132), (44, 50, 60)
+        for pf in self.puffs:
+            k = min(1.0, pf["t"] / pf["life"])
+            r = int(pf["r0"] * (1.0 + 2.0 * k))
+            col = tuple(int(c1[i] + (c2[i] - c1[i]) * k) for i in range(3))
+            pygame.draw.circle(s, col, (int(pf["x"]), int(pf["y"])), r)
+
+    def _draw_gears(self, s, ox, oy, now):
+        k = 1.0
+        offs = {}
+        if self.anim:
+            k = ease_out(min(1.0, self.anim["t"] / self.anim["dur"]))
+            for src, dst in self.anim["pairs"]:
+                offs[dst] = ((src[1] - dst[1]) * CELL * (1 - k),
+                             (src[0] - dst[0]) * CELL * (1 - k))
+        # призрачные контуры: где шестерёнки должны стоять в сборке
+        if self.show_ghost and self.state == "play":
+            for p, v in self.solved_grid.items():
+                if v == "gear" and self.grid.get(p) is None:
+                    gx = ox + p[1] * CELL + CELL / 2
+                    gy = oy + p[0] * CELL + CELL / 2
+                    s.blit(self.ghost_img,
+                           self.ghost_img.get_rect(center=(int(gx), int(gy))))
+        # тени
+        for p, v in self.grid.items():
+            if v not in PASSABLE:
+                continue
+            dx, dy = offs.get(p, (0, 0))
+            cx = ox + p[1] * CELL + CELL / 2 + dx
+            cy = oy + p[0] * CELL + CELL / 2 + dy
+            s.blit(self.shadow, self.shadow.get_rect(center=(cx + 3, cy + 6)))
+        # шестерёнки
+        for p, v in self.grid.items():
+            if v not in PASSABLE:
+                continue
+            dx, dy = offs.get(p, (0, 0))
+            cx = ox + p[1] * CELL + CELL / 2 + dx
+            cy = oy + p[0] * CELL + CELL / 2 + dy
+            ang = self.angles.get(p, 0.0)
+            if v == "driver" and self.state == "play":
+                ang = 10 * math.sin(now * 3)
+            if self.anim:
+                sign = self.anim["roll_map"].get(p)
+                if sign:
+                    ang += sign * ROLL_DEG * k          # шестерёнка перекатывается
+            img = self._gear_img(v)
+            rot = pygame.transform.rotate(img, ang)
+            s.blit(rot, rot.get_rect(center=(int(cx), int(cy))))
+        # подсветка работающей цепи
+        if self.chain:
+            self.ring.set_alpha(int(110 + 40 * math.sin(now * 4)))
+            for p in self.chain:
+                cx = ox + p[1] * CELL + CELL / 2
+                cy = oy + p[0] * CELL + CELL / 2
+                s.blit(self.ring, self.ring.get_rect(center=(int(cx), int(cy))))
+
+    def _gear_img(self, v):
+        img = self.gear_cache.get(v)
+        if img is None:
+            style = {"gear": GOLD_STYLE, "fixed": STEEL_STYLE,
+                     "driver": DRIVER_STYLE, "target": TARGET_STYLE}[v]
+            img = make_gear(GEAR_R, style, GEAR_TEETH)
+            self.gear_cache[v] = img
+        return img
+
+    def _draw_move_arrow(self, s, ox, oy, cell):
+        """Стрелка от шестерёнки к клетке, куда она перекатится."""
+        pairs = find_slide(self.grid, self.n, cell)
+        if not pairs:
+            return
+        src, dst = pairs[-1]
+        sx = ox + src[1] * CELL + CELL / 2
+        sy = oy + src[0] * CELL + CELL / 2
+        ux, uy = dst[1] - src[1], dst[0] - src[0]
+        L = math.hypot(ux, uy)
+        ux, uy = ux / L, uy / L
+        x1, y1 = sx + ux * 58, sy + uy * 58
+        x2, y2 = sx + ux * 92, sy + uy * 92
+        pygame.draw.line(s, GOLD_L, (x1, y1), (x2, y2), 3)
+        a = math.atan2(uy, ux)
+        for da in (math.radians(150), -math.radians(150)):
+            wx, wy = pol(x2, y2, 11, a + da)
+            pygame.draw.line(s, GOLD_L, (x2, y2), (wx, wy), 3)
+
+    def _draw_hover(self, s, ox, oy):
+        if self.state != "play" or self.anim:
+            return
+        cell = self._cell_at(self.mouse)
+        if not cell or self.grid.get(cell) != "gear":
+            return
+        pairs = find_slide(self.grid, self.n, cell)
+        if not pairs:
+            return
+        # подсвечиваем весь сдвигаемый ряд
+        for src, _dst in pairs:
+            rect = pygame.Rect(int(ox + src[1] * CELL) + 4, int(oy + src[0] * CELL) + 4,
+                               CELL - 8, CELL - 8)
+            pygame.draw.rect(s, GOLD_L, rect, 3, border_radius=10)
+        # стрелка от выбранной шестерёнки к пустой клетке
+        self._draw_move_arrow(s, ox, oy, cell)
+
+    def _draw_flash(self, s):
+        if not self.flash:
+            return
+        f = self.flash
+        a = max(0.0, f["t"] / f["life"])
+        pygame.draw.rect(s, f["col"], f["rect"], max(2, int(2 + 3 * a)),
+                         border_radius=f["radius"])
+
+    def _draw_hud(self, s):
+        pygame.draw.rect(s, (24, 29, 38), (0, 0, W, HUD_H))
+        pygame.draw.line(s, CELL_LN, (0, HUD_H), (W, HUD_H), 2)
+        # слева двухэтажная колонка: логотип, под ним — контекст партии
+        # (метка под логотипом не конкурирует со счётчиками за ширину и
+        # никогда не обрезается даже для самого длинного имени уровня)
+        img = self.fonts(28, "ШЕСТЕРЁНКИ", GOLD_L, True)
+        s.blit(img, (16, 8))
+        if self.state == "win":
+            elapsed = self.win_time
+        else:
+            elapsed = _time.time() - self.t0
+        stats = "Ходы: {}   Время: {}".format(self.moves, fmt_time(elapsed))
+        # страховка: счётчики не должны наезжать на кнопки справа и колонку
+        # слева (рекордно длинная строка) — обрезаем с "…" до доступной ширины
+        stats_max = 2 * min((W // 2) - (16 + img.get_width() + 14),
+                            (W - 336) - 12 - (W // 2))
+        stats = _ellipsize(stats, 22, stats_max, self.fonts)
+        img_stats = self.fonts(22, stats, TEXT)
+        s.blit(img_stats, img_stats.get_rect(center=(W // 2, HUD_H // 2 - 2)))
+        if self.state != "menu":
+            if self.campaign_idx is not None:
+                lab = "{}. {}".format(
+                    self.campaign_idx + 1,
+                    CAMPAIGN_LEVELS[self.campaign_idx]["name"])
+            elif self.daily:
+                lab = "Вызов дня"
+            else:
+                lab = DIFFS[self.diff]["label"]
+            # до левого края счётчиков должен оставаться зазор от колонки слева
+            lab = _ellipsize(lab, 15,
+                             max(0, W // 2 - img_stats.get_width() // 2 - 32),
+                             self.fonts)
+            img2 = self.fonts(15, lab, SUB)
+            s.blit(img2, (16, 41))
+        for b in self.hud_buttons:
+            b.draw(s, self.mouse, self.fonts)
+
+    def _draw_win(self, s):
+        banner = pygame.Surface((680, 200), pygame.SRCALPHA)
+        pygame.draw.rect(banner, (16, 21, 30, 225), banner.get_rect(), border_radius=16)
+        pygame.draw.rect(banner, (120, 132, 150, 130), banner.get_rect(), 2, border_radius=16)
+        s.blit(banner, (W // 2 - 340, H - 248))
+        if self.campaign_idx is not None:
+            i = self.campaign_idx
+            if i == len(CAMPAIGN_LEVELS) - 1:
+                title = "КАМПАНИЯ ПРОЙДЕНА!"
+            else:
+                title = "УРОВЕНЬ {} ПРОЙДЕН!".format(i + 1)
+        else:
+            title = "МЕХАНИЗМ ЗАПУЩЕН!"
+        self._ctxt(s, 34, title, GOLD_L, (W // 2, H - 208), bold=True)
+        for i in range(3):
+            col = GOLD_L if i < self.win_stars else (74, 82, 96)
+            draw_star(s, (W // 2 - 46 + i * 46, H - 176), 15, col)
+        stats = "Ходов: {}   ·   Время: {}   ·   +{} {}".format(
+            self.win_moves, fmt_time(self.win_time), self.win_score,
+            plural_points(self.win_score))
+        self._ctxt(s, 20, stats, TEXT, (W // 2, H - 148))
+        par_hint = ""
+        if self.win_stars < 3:
+            par_hint = "   ·   до 3 звёзд: ≤{} ходов".format(
+                STAR_PAR[self.diff][0])
+        if self.campaign_idx is not None:
+            total = sum(self.camp["stars"])
+            if self.camp_prev_stars and self.win_stars > self.camp_prev_stars:
+                extra = "Звёзды улучшены: {} → {}".format(
+                    self.camp_prev_stars, self.win_stars)
+            elif self.camp_new_unlock:
+                extra = "Открыт уровень {}!".format(self.campaign_idx + 2)
+            elif self.camp_next is None:
+                extra = "Все механизмы собраны — кампания завершена!"
+            else:
+                extra = "Уровень уже был пройден — улучшайте звёзды!"
+            self._ctxt(s, 17, "{}   ·   Звёзд: {} / {}".format(
+                extra, total, 3 * len(CAMPAIGN_LEVELS)), GREEN,
+                (W // 2, H - 124))
+        elif self.new_record:
+            self._ctxt(s, 17, "НОВЫЙ РЕКОРД!{}".format(par_hint),
+                       GREEN, (W // 2, H - 124), bold=True)
+        else:
+            rec = self.records.get("daily" if self.daily else self.diff)
+            if rec:
+                self._ctxt(s, 16, "Рекорд: {} {} · {}{}".format(
+                    rec["moves"], plural_moves(rec["moves"]),
+                    fmt_time(rec["time"]), par_hint),
+                    SUB, (W // 2, H - 124))
+        for b in self.win_buttons:
+            b.draw(s, self.mouse, self.fonts)

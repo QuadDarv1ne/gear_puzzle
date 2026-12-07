@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Игра создаёт файл автоматически рядом с main.py
+gear_puzzle_records.json
+
+# IDE / ОС
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
