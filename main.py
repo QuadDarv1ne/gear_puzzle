@@ -23,3 +23,10 @@ def main():
         game.present()
     game._save_state()
     pygame.quit()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
