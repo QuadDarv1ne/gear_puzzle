@@ -133,16 +133,20 @@ def scrambled_from(solved, n, moves, rng):
     return g
 
 
-def find_slide(grid, n, pos):
+def find_slide(grid, n, pos, direction=None):
     """Куда сдвинется шестерёнка: список пар (откуда, куда) или None.
 
     Поддерживает сдвиг целого ряда (как в классических пятнашках).
+    direction — кортеж (dr, dc): рассматривать только это направление
+    (подсказка знает точный сдвиг); None — кратчайший из четырёх.
     """
     if grid.get(pos) != "gear":
         return None
+    dirs = (direction,) if direction is not None \
+        else ((1, 0), (-1, 0), (0, 1), (0, -1))
     best = None
     r0, c0 = pos
-    for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+    for dr, dc in dirs:
         r, c = r0 + dr, c0 + dc
         path = []
         while 0 <= r < n and 0 <= c < n:
@@ -170,3 +174,86 @@ def apply_slide(grid, angles, pairs):
         grid[src] = None
         angles[dst] = angles.get(src, 0.0)
         angles[src] = 0.0
+
+
+# ------------------------------------------------------------ решатель-подсказка
+def _component(gears, static, n, start):
+    """Клетки, сцепленные с start (шестерёнки + неподвижные элементы)."""
+    passable = gears | static
+    seen = {start}
+    dq = deque([start])
+    while dq:
+        p = dq.popleft()
+        for q in neighbors4(p):
+            if 0 <= q[0] < n and 0 <= q[1] < n and q not in seen and q in passable:
+                seen.add(q)
+                dq.append(q)
+    return seen
+
+
+def _slides(gears, static, n):
+    """Все сдвиги из состояния: (клетка-источник, направление, новый набор)."""
+    for p in gears:
+        for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            r, c = p[0] + dr, p[1] + dc
+            path = []
+            while 0 <= r < n and 0 <= c < n:
+                q = (r, c)
+                if q in static:
+                    break
+                if q not in gears:
+                    # сдвигаем цепочку p -> ... -> q (весь ряд до пустой клетки)
+                    out = set(gears)
+                    prev = q
+                    for cell in reversed([p] + path):
+                        out.discard(cell)
+                        out.add(prev)
+                        prev = cell
+                    yield p, (dr, dc), frozenset(out)
+                    break
+                path.append(q)
+                r += dr
+                c += dc
+
+
+def solve_hint(grid, solved_grid, n, width=25, depth=30):
+    """Первый ход, ведущий к замыканию цепи (beam search).
+
+    Жадный выбор хода застревает в циклах на большинстве уровней — здесь
+    просматривается несколько вариантов вперёд. Возвращает (клетка,
+    направление (dr, dc)) или None. Направление важно: find_slide без него
+    может выбрать другой сдвиг той же клетки, и подсказка не сойдётся к цели.
+    """
+    gears = frozenset(p for p, v in grid.items() if v == "gear")
+    static = frozenset(p for p, v in grid.items()
+                       if v in ("fixed", "driver", "target"))
+    goal = frozenset(p for p, v in solved_grid.items() if v == "gear")
+    driver, target = (n - 1, 0), (0, n - 1)
+
+    def score(state):
+        comp = _component(state, static, n, driver)
+        if target in comp:
+            return 1e9
+        in_place = len(state & goal)
+        dist = min(abs(target[0] - q[0]) + abs(target[1] - q[1]) for q in comp)
+        return in_place * 4.0 - dist * 3.0 + len(comp) * 0.5
+
+    beam = [(score(gears), gears, None)]      # (оценка, состояние, первый ход)
+    seen = {gears}
+    for _ in range(depth):
+        cand = []
+        for _s, cur, first in beam:
+            for src, direction, new in _slides(cur, static, n):
+                if new in seen:
+                    continue
+                seen.add(new)
+                first_move = (src, direction) if first is None else first
+                if target in _component(new, static, n, driver):
+                    return first_move
+                cand.append((score(new), new, first_move))
+        if not cand:
+            return None
+        cand.sort(key=lambda t: -t[0])
+        beam = [(s, st, f) for s, st, f in cand[:width]]
+    return None
+

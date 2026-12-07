@@ -14,9 +14,10 @@ from .config import (BTN_H, CAMPAIGN_LEVELS, CELL, CELL_BG, DIFFS,
                      SIZE_KEY, STAR_PAR, STEEL, STEEL_D, STEEL_L, STEEL_O,
                      STEEL_STYLE, SUB, TARGET_STYLE, TEXT, CELL_LN, W)
 from .graphics import (Button, _ellipsize, draw_star, load_font,
-                       make_background, make_ghost, make_gear, make_shadow)
+                       make_background, make_ghost, make_gear, make_glow,
+                       make_ring_glow, make_shadow)
 from .levels import (apply_slide, bfs_chain, find_slide, gen_level,
-                     is_connected, scrambled_from)
+                     is_connected, scrambled_from, solve_hint)
 from .sounds import Sounds
 from .utils import (_int_or, _pack_cells, _unpack_cells, _valid_daily,
                     calc_stars, ease_out, fmt_time, load_records,
@@ -52,11 +53,12 @@ class Game:
 
         self.gear_cache = {}
         self.shadow = make_shadow(GEAR_R + GEAR_TOOTH + 2)
-        self.shadow.set_alpha(80)
-        self.ring = pygame.Surface(((GEAR_R + GEAR_TOOTH + 9) * 2,) * 2, pygame.SRCALPHA)
-        pygame.draw.circle(self.ring, GLOW,
-                           (self.ring.get_width() // 2, self.ring.get_height() // 2),
-                           GEAR_R + GEAR_TOOTH + 5, 4)
+        self.shadow.set_alpha(110)
+        # мягкое кольцо вокруг шестерёнок работающей цепи
+        self.ring = make_ring_glow(GEAR_R + GEAR_TOOTH + 5, GLOW)
+        # ореол лампы "ВЫХОД" (зелёный/красный — по состоянию цепи)
+        self.glow_ok = make_glow(30, GREEN)
+        self.glow_no = make_glow(30, RED)
         self.ghost_img = make_ghost()
 
         self.menu_buttons = self._menu_buttons()
@@ -108,9 +110,13 @@ class Game:
             self._fonts[key] = f
         return f.render(text, True, color)
 
-    def _ctxt(self, s, size, text, color, center, bold=False):
+    def _ctxt(self, s, size, text, color, center, bold=False, shadow=False):
         img = self.fonts(size, text, color, bold)
-        s.blit(img, img.get_rect(center=center))
+        rect = img.get_rect(center=center)
+        if shadow:
+            # тёмная подложка под крупным заголовком — объёмный вид
+            s.blit(self.fonts(size, text, (10, 13, 18), bold), rect.move(2, 3))
+        s.blit(img, rect)
 
     # ------------------------------------------------------------- уровни
     def _setup_board(self, n):
@@ -256,10 +262,28 @@ class Game:
         self.snd.click()
 
     def _hint(self):
-        """Найти ход, который сильнее всего приближает цепь к выходу."""
+        """Подсказать ход, ведущий к замыканию цепи.
+
+        Сначала beam search по состояниям (solve_hint) — он находит ход даже
+        там, где жадный выбор застревает в цикле. Если решатель не справился,
+        откатываемся к жадной эвристике (запасной вариант). Ход — это клетка
+        плюс направление: find_slide без направления может выбрать другой
+        сдвиг той же клетки, и подсказка не приведёт к цели.
+        """
         if self.state != "play" or self.anim:
             self.snd.deny()
             return
+        move = solve_hint(self.grid, self.solved_grid, self.n)
+        if move is None:
+            move = self._hint_greedy()
+        if move is None:
+            self.snd.deny()
+            return
+        self.hint = dict(cell=move[0], dir=move[1], t=2.8)
+        self.snd.click()
+
+    def _hint_greedy(self):
+        """Запасной жадный поиск: максимум сцепленных/на месте шестерёнок."""
         best, best_key = None, None
         for p, v in self.grid.items():
             if v != "gear":
@@ -270,16 +294,15 @@ class Game:
             g2 = dict(self.grid)
             apply_slide(g2, {}, pairs)
             comp = bfs_chain(g2, self.n, self.driver_pos)
+            in_place = sum(1 for q, val in g2.items()
+                           if val == "gear" and self.solved_grid.get(q) == "gear")
             dist = min(abs(self.target_pos[0] - q[0]) + abs(self.target_pos[1] - q[1])
                        for q in comp)
-            key = (1 if self.target_pos in comp else 0, len(comp), -dist)
+            key = (1 if self.target_pos in comp else 0, in_place, len(comp), -dist)
             if best_key is None or key > best_key:
-                best_key, best = key, p
-        if best is None:
-            self.snd.deny()
-            return
-        self.hint = dict(cell=best, t=2.8)
-        self.snd.click()
+                src, dst = pairs[-1]
+                best_key, best = key, (p, (dst[0] - src[0], dst[1] - src[1]))
+        return best
 
     # ------------------------------------------- окно / сохранение / меню
     def _fit(self, ww=None, wh=None):
@@ -290,6 +313,21 @@ class Game:
         self.scale = max(0.05, min(ww / W, wh / H))
         self.offx = (ww - W * self.scale) / 2.0
         self.offy = (wh - H * self.scale) / 2.0
+
+    def _toggle_fullscreen(self):
+        """Переключение полного экрана с защитой от сбоев драйвера."""
+        try:
+            pygame.display.toggle_fullscreen()
+        except pygame.error:
+            # некоторые драйверы/виртуальные машины не поддерживают toggle
+            # на лету — пробуем пересоздать поверхность
+            try:
+                flags = pygame.display.get_surface().get_flags()
+                full = bool(flags & pygame.FULLSCREEN)
+                pygame.display.set_mode((W, H),
+                                        pygame.FULLSCREEN if not full else pygame.RESIZABLE)
+            except pygame.error:
+                pass  # не ломать игру при любом сбое
 
     def _map_pos(self, pos):
         sc = self.scale or 1.0
@@ -489,7 +527,7 @@ class Game:
             # (в русской раскладке клавиша F — это буква "а", и полный экран
             # не должен включаться при наборе текста)
             if e.key == pygame.K_F11 or (e.key == pygame.K_f and u == "f"):
-                pygame.display.toggle_fullscreen()
+                self._toggle_fullscreen()
                 self._fit()
             elif e.key == pygame.K_ESCAPE:
                 if self.state == "win" and self.campaign_idx is not None:
@@ -852,7 +890,7 @@ class Game:
         s.blit(img_b, img_b.get_rect(center=(cx, cy)))
         img_s = pygame.transform.rotate(self.menu_gear_small, -self.menu_angle * 1.83 + 15)
         s.blit(img_s, img_s.get_rect(center=(cx - 143, cy)))
-        self._ctxt(s, 64, "ШЕСТЕРЁНКИ", GOLD_L, (W // 2, 322), bold=True)
+        self._ctxt(s, 64, "ШЕСТЕРЁНКИ", GOLD_L, (W // 2, 322), bold=True, shadow=True)
         self._ctxt(s, 22, "скользящая головоломка с шестерёнками в духе Lost in Play",
                    SUB, (W // 2, 372))
         self._ctxt(s, 20, "Выбери размер доски и собери механизм:", TEXT, (W // 2, 428))
@@ -934,7 +972,7 @@ class Game:
         return cards
 
     def _draw_campaign(self, s):
-        self._ctxt(s, 40, "КАМПАНИЯ", GOLD_L, (W // 2, 84), bold=True)
+        self._ctxt(s, 40, "КАМПАНИЯ", GOLD_L, (W // 2, 84), bold=True, shadow=True)
         stars = sum(self.camp["stars"])
         done = sum(1 for x in self.camp["best"] if x is not None)
         hdr = "Звёзды: {} / {}   ·   Машин собрано: {} из {}   ·   Очки: {}".format(
@@ -1023,15 +1061,31 @@ class Game:
                 pygame.draw.rect(s, GOLD_L, rect, max(2, int(2 + 3 * a)),
                                  border_radius=12)
                 # стрелка направления — как при наведении: подсказка показывает
-                # не только какую шестерёнку, но и куда её катить
-                self._draw_move_arrow(s, ox, oy, self.hint["cell"])
+                # не только какую шестерёнку, но и куда её катить; направление
+                # берём из решателя, а не из find_slide (он может выбрать
+                # другой сдвиг той же клетки)
+                self._draw_move_arrow(s, ox, oy, self.hint["cell"],
+                                      self.hint.get("dir"))
         self._draw_flash(s)
 
     def _draw_board(self, s, ox, oy):
         n = self.n
         pr = pygame.Rect(int(ox) - 16, int(oy) - 16, n * CELL + 32, n * CELL + 32)
+        # мягкая тень под плитой
+        shadow = pygame.Surface((pr.width + 4, pr.height + 4), pygame.SRCALPHA)
+        pygame.draw.rect(shadow, (0, 0, 0, 35), shadow.get_rect(), border_radius=18)
+        s.blit(shadow, (pr.left - 2, pr.top - 2))
         pygame.draw.rect(s, PLATE, pr, border_radius=18)
         pygame.draw.rect(s, PLATE_D, pr, 4, border_radius=18)
+        # тонкая фаска: светлая линия сверху-слева, тёмная снизу-справа
+        pygame.draw.line(s, CELL_LN, (pr.left + 14, pr.top + 2),
+                         (pr.right - 14, pr.top + 2), 2)
+        pygame.draw.line(s, CELL_LN, (pr.left + 2, pr.top + 14),
+                         (pr.left + 2, pr.bottom - 14), 2)
+        pygame.draw.line(s, PLATE_D, (pr.left + 14, pr.bottom - 2),
+                         (pr.right - 14, pr.bottom - 2), 2)
+        pygame.draw.line(s, PLATE_D, (pr.right - 2, pr.top + 14),
+                         (pr.right - 2, pr.bottom - 14), 2)
         for cx, cy in ((pr.left + 20, pr.top + 20), (pr.right - 20, pr.top + 20),
                        (pr.left + 20, pr.bottom - 20), (pr.right - 20, pr.bottom - 20)):
             pygame.draw.circle(s, STEEL_D, (cx, cy), 7)
@@ -1101,15 +1155,14 @@ class Game:
         pygame.draw.rect(tag, (70, 80, 96, 160), tag.get_rect(), 1, border_radius=12)
         s.blit(tag, (lamp_x - 76, 62))
         col = GREEN if spin else RED
-        glow = 90 + 50 * math.sin(now * (6 if spin else 2))
-        for rr, aa in ((22, int(glow * 0.22)), (16, int(glow * 0.45))):
-            g = pygame.Surface((rr * 2, rr * 2), pygame.SRCALPHA)
-            pygame.draw.circle(g, col, (rr, rr), rr)
-            g.set_alpha(max(0, aa))
-            s.blit(g, (lamp_x - rr, lamp_y - rr))
+        # мягкий пульсирующий ореол (прекомпилированный градиент)
+        glow_img = self.glow_ok if spin else self.glow_no
+        pulse = 0.5 + 0.5 * math.sin(now * (6 if spin else 2))
+        glow_img.set_alpha(int(90 + 120 * pulse))
+        s.blit(glow_img, glow_img.get_rect(center=(lamp_x, lamp_y)))
         pygame.draw.circle(s, col, (lamp_x, lamp_y), 11)
         pygame.draw.circle(s, STEEL_O, (lamp_x, lamp_y), 11, 2)
-        self._ctxt(s, 20, "ВЫХОД", TEXT, (lamp_x, lamp_y - 32), bold=True)
+        self._ctxt(s, 20, "ВЫХОД", TEXT, (lamp_x, lamp_y - 32), bold=True, shadow=True)
         status = "цепь замкнута!" if spin else "цепь разомкнута"
         self._ctxt(s, 16, status, GREEN if spin else SUB, (lamp_x, lamp_y + 28))
         total = max(1, self.chain_goal)
@@ -1201,9 +1254,15 @@ class Game:
             self.gear_cache[v] = img
         return img
 
-    def _draw_move_arrow(self, s, ox, oy, cell):
-        """Стрелка от шестерёнки к клетке, куда она перекатится."""
-        pairs = find_slide(self.grid, self.n, cell)
+    def _draw_move_arrow(self, s, ox, oy, cell, direction=None):
+        """Стрелка от шестерёнки к клетке, куда она перекатится.
+
+        direction (dr, dc) — точное направление сдвига (подсказка решателя);
+        без него берётся кратчайший сдвиг, как при наведении мышью.
+        """
+        pairs = find_slide(self.grid, self.n, cell, direction)
+        if not pairs:
+            pairs = find_slide(self.grid, self.n, cell)
         if not pairs:
             return
         src, dst = pairs[-1]
@@ -1296,7 +1355,7 @@ class Game:
                 title = "УРОВЕНЬ {} ПРОЙДЕН!".format(i + 1)
         else:
             title = "МЕХАНИЗМ ЗАПУЩЕН!"
-        self._ctxt(s, 34, title, GOLD_L, (W // 2, H - 208), bold=True)
+        self._ctxt(s, 34, title, GOLD_L, (W // 2, H - 208), bold=True, shadow=True)
         for i in range(3):
             col = GOLD_L if i < self.win_stars else (74, 82, 96)
             draw_star(s, (W // 2 - 46 + i * 46, H - 176), 15, col)

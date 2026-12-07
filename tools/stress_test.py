@@ -1,0 +1,194 @@
+# -*- coding: utf-8 -*-
+"""Стресс-тест игры: прогон через скриптовые события и автоигру по подсказкам.
+
+Запуск из корня проекта:  python tools/stress_test.py
+Игра должна пройти все проверки без исключений; автоигра обязана собрать
+все 12 машин кампании. Файл gear_puzzle_records.json перезаписывается —
+делайте копию, если рекорды дороги.
+"""
+import os
+import random
+import sys
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+
+import pygame
+
+from gear_puzzle.config import CAMPAIGN_LEVELS, FPS, H, W
+from gear_puzzle.game import Game
+from gear_puzzle.levels import find_slide, is_connected
+
+ERRORS = []
+
+
+def step(g, dt=0.05):
+    g.update(dt)
+    g.draw()
+    g.present()
+
+
+def feed(g, events):
+    for e in events:
+        try:
+            g.handle_event(e)
+        except Exception:
+            ERRORS.append(("event " + str(e.type), traceback.format_exc()))
+
+
+def key(code, u=""):
+    e = pygame.event.Event(pygame.KEYDOWN, key=code, unicode=u, mod=0)
+    return e
+
+
+def click(pos):
+    return pygame.event.Event(pygame.MOUSEBUTTONDOWN, pos=pos, button=1, mod=0)
+
+
+def resize(w, h):
+    return pygame.event.Event(pygame.VIDEORESIZE, w=w, h=h, size=(w, h))
+
+
+def autoplay(g, limit=400):
+    """Автоигра по подсказкам до победы (или лимита ходов)."""
+    n = g.n
+    guard = 0
+    while g.state == "play" and guard < limit:
+        g._hint()
+        cell = g.hint["cell"] if g.hint else None
+        if cell is None:
+            break
+        pairs = find_slide(g.grid, n, cell, g.hint.get("dir"))
+        if not pairs:
+            break
+        g._do_slide(pairs)
+        if g.anim:
+            g.anim["t"] = g.anim["dur"]
+        step(g)
+        guard += 1
+    return g.state == "win"
+
+
+def main():
+    g = Game()
+
+    # 1. меню: клавиатура + клики + ресайзы (в т.ч. вырожденные)
+    for code in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP, pygame.K_DOWN,
+                 pygame.K_HOME, pygame.K_END, pygame.K_RETURN, pygame.K_SPACE):
+        feed(g, [key(code)])
+        step(g)
+    for wh in ((1, 1), (400, 300), (1920, 1080), (1180, 860)):
+        feed(g, [resize(*wh)])
+        step(g)
+    for pos in ((0, 0), (W - 1, H - 1), (W // 2, 468)):
+        feed(g, [click(pos)])
+        step(g)
+    print("1. меню пережило клавиатуру/клики/ресайзы, state =", g.state)
+
+    # 2. все уровни кампании: старт, автоигра до победы, экран победы, кнопки
+    wins = 0
+    for i in range(len(CAMPAIGN_LEVELS)):
+        g.state = "menu"
+        g._action(("camp", i))
+        step(g)
+        if autoplay(g):
+            wins += 1
+        step(g)
+        # экран победы: клик по каждой кнопке
+        for b in list(g.win_buttons) + list(g.hud_buttons):
+            if g.state != "win":
+                break
+            feed(g, [click(b.rect.center)])
+            step(g)
+    print("2. кампания: побед", wins, "из", len(CAMPAIGN_LEVELS),
+          "состояний набрано без исключений")
+
+    # 3. свободная игра: все сложности, вызов дня, undo/redo, подсказки,
+    #    ghost/sound, сохранение и загрузка
+    for diff in ("easy", "normal", "hard"):
+        g.new_level(diff)
+        for _ in range(30):
+            g._hint()
+            if g.hint:
+                pairs = find_slide(g.grid, g.n, g.hint["cell"],
+                                   g.hint.get("dir"))
+                if pairs:
+                    g._do_slide(pairs)
+                    if g.anim:
+                        g.anim["t"] = g.anim["dur"]
+            step(g)
+        for _ in range(15):
+            g._undo()
+            step(g)
+    print("3. свободная игра: ходы/отмены без исключений, state =", g.state)
+
+    g.new_level(None, daily="2026-12-07")
+    step(g)
+    print("4. вызов дня:", g.diff, "n =", g.n)
+
+    # 5. битые сохранения — игра не должна падать
+    import json
+    from gear_puzzle.config import RECORDS_PATH
+    for bad in ({"n": 5}, {"n": "x"}, {"n": 5, "grid": {"0,0": "driver"}},
+                {"n": 5, "grid": {}, "solved": {}, "angles": {}, "moves": [],
+                 "elapsed": "abc"}, {"n": 5, "grid": {}, "solved": {},
+                                    "angles": {}, "campaign": 99}):
+        g.data["save"] = bad
+        g._load_save()
+        step(g)
+    print("5. битые сохранения обработаны, state =", g.state)
+
+    # 6. рекорды из мусора
+    with open(RECORDS_PATH, "w", encoding="utf-8") as f:
+        json.dump({"records": {"easy": {"moves": "x"}}, "score": [1],
+                   "campaign": "abc", "stats": 5}, f)
+    from gear_puzzle.utils import load_records
+    d = load_records()
+    assert d["score"] == 0 and isinstance(d["campaign"], dict)
+    print("6. мусорный файл рекордов нормализован")
+
+    # 7. все клавиши во всех состояниях
+    g.state = "menu"
+    for st in ("menu", "campaign", "play", "win"):
+        if st == "play":
+            g.new_level("easy")
+        elif st == "campaign":
+            g._action("campaign")
+        elif st == "win":
+            g.new_level("easy")
+            autoplay(g)
+        for code, u in ((pygame.K_z, "я"), (pygame.K_h, "р"), (pygame.K_g, "п"),
+                        (pygame.K_r, "к"), (pygame.K_n, "т"), (pygame.K_m, "ь"),
+                        (pygame.K_c, "с"), (pygame.K_ESCAPE, ""),
+                        (pygame.K_SPACE, " "), (pygame.K_RETURN, "\r"),
+                        (pygame.K_F11, ""), (pygame.K_1, "1"), (pygame.K_0, "0"),
+                        (pygame.K_HOME, ""), (pygame.K_END, ""),
+                        (pygame.K_LEFT, ""), (pygame.K_DOWN, "")):
+            feed(g, [key(code, u)])
+            step(g)
+    print("7. все клавиши во всех состояниях без исключений")
+
+    # 8. инварианты генерации на большой выборке
+    from gear_puzzle.levels import gen_level, scrambled_from
+    rng = random.Random(12345)
+    bad = 0
+    for _ in range(60):
+        n = rng.choice((4, 5, 6))
+        lv = rng.choice(CAMPAIGN_LEVELS)
+        solved = gen_level(n, lv["fixed"], lv["spare"], rng)
+        sc = scrambled_from(solved, n, lv["moves"], rng)
+        if is_connected(sc, n):
+            bad += 1
+    print("8. генерация: 60 уровней, замкнутых стартов =", bad)
+
+    print("\n=== ОШИБОК:", len(ERRORS), "===")
+    for name, tb in ERRORS[:6]:
+        print("---", name)
+        print(tb)
+
+
+if __name__ == "__main__":
+    main()
