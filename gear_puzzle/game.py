@@ -9,10 +9,11 @@ import pygame
 
 from .config import (BTN_H, CAMPAIGN_LEVELS, CELL, CELL_BG, DIFFS,
                      DRIVER_STYLE, GEAR_R, GEAR_TEETH, GEAR_TOOTH, GOLD,
-                     GOLD_L, GOLD_STYLE, GLOW, GREEN, H, HOLE, HOLE_IN, HUD_H,
-                     PANEL_W, PASSABLE, PLATE, PLATE_D, RED, ROLL_DEG, SCREW,
-                     SIZE_KEY, STAR_PAR, STEEL, STEEL_D, STEEL_L, STEEL_O,
-                     STEEL_STYLE, SUB, TARGET_STYLE, TEXT, CELL_LN, W)
+                     GOLD_L, GOLD_STYLE, GLOW, GREEN, H, HOLE, HOLE_IN,
+                     KEYBIND_DEFS, KEYBIND_LABELS, HUD_H, PANEL_W, PASSABLE,
+                     PLATE, PLATE_D, RED, ROLL_DEG, SCREW, SIZE_KEY, STAR_PAR,
+                     STEEL, STEEL_D, STEEL_L, STEEL_O, STEEL_STYLE, SUB,
+                     TARGET_STYLE, TEXT, CELL_LN, W)
 from .graphics import (Button, _ellipsize, draw_star, load_font,
                        make_background, make_ghost, make_gear, make_glow,
                        make_ring_glow, make_shadow)
@@ -20,8 +21,9 @@ from .levels import (apply_slide, bfs_chain, find_slide, gen_level,
                      is_connected, scrambled_from, solve_hint)
 from .sounds import Sounds
 from .utils import (_int_or, _pack_cells, _unpack_cells, _valid_daily,
-                    calc_stars, ease_out, fmt_time, load_records,
-                    plural_moves, plural_points, pol, save_records, win_points)
+                    calc_stars, default_keybinds, ease_out, fmt_time,
+                    key_name, load_records, plural_moves, plural_points,
+                    pol, save_records, win_points)
 
 
 class Game:
@@ -102,6 +104,14 @@ class Game:
         self.puffs = []
         self.smoke_t = 0.0
         self.data.setdefault("stats", {"games": 0, "wins": 0})
+
+        # ---- управление: пользовательские привязки поверх дефолтов
+        self.keybinds = default_keybinds()
+        self.keybinds.update(self.data.get("keybinds") or {})
+        self.sett_sel = 0             # курсор экрана настроек
+        self.sett_capture = None      # действие, ожидающее нажатия клавиши
+        self.sett_rows = []           # прямоугольники строк (для кликов)
+        self.sett_buttons = []
 
     # -------------------------------------------------------- шрифты/текст
     def fonts(self, size, text, color=TEXT, bold=False):
@@ -365,6 +375,9 @@ class Game:
         x0 = (W - total) // 2
         btns = [Button((x0 + i * (w + gap), 468, w, 56), lb, act, 19)
                 for i, (lb, act) in enumerate(labels)]
+        # кнопка настроек управления — справа под «Продолжить»
+        btns.append(Button((W - 324, 82, 300, 40), "Управление",
+                           "settings", 17))
         sv = self.data.get("save")
         # сохранение могло быть испорчено вручную (records-файл редактируют
         # и ломают): кнопку "Продолжить" строим только для данных, которые
@@ -467,6 +480,19 @@ class Game:
             self._trigger_win()
 
     # ------------------------------------------------------------- события
+    def _bound_action(self, e):
+        """Действие по нажатию: сравниваем код клавиши из привязок.
+        Юникод-совпадение (русская раскладка) тоже принимаем: пользователь
+        мог оставить дефолт, а физическая клавиша та же в обеих раскладках."""
+        u = (getattr(e, "unicode", "") or "").lower()
+        for act, b in self.keybinds.items():
+            if e.key == b["key"]:
+                return act
+            uni = (b.get("uni") or "").lower()
+            if uni and u == uni and e.key != pygame.K_ESCAPE:
+                return act
+        return None
+
     def handle_event(self, e):
         if e.type == pygame.VIDEORESIZE:
             self._fit(e.w, e.h)
@@ -534,6 +560,16 @@ class Game:
                     if b.hit(e.pos):
                         self._action(b.action)
                         return
+            elif self.state == "settings":
+                for i, rect in enumerate(self.sett_rows):
+                    if rect.collidepoint(e.pos):
+                        self.sett_sel = i
+                        self._start_capture()
+                        return
+                for b in self.sett_buttons:
+                    if b.hit(e.pos):
+                        self._action(b.action)
+                        return
         elif e.type == pygame.KEYDOWN:
             u = (getattr(e, "unicode", "") or "").lower()
             # F11 в любой раскладке; латинская F — только если это точно "f"
@@ -543,15 +579,23 @@ class Game:
                 self._toggle_fullscreen()
                 self._fit()
             elif e.key == pygame.K_ESCAPE:
-                if self.state == "win" and self.campaign_idx is not None:
+                if self.state == "settings":
+                    if self.sett_capture is not None:
+                        self.sett_capture = None   # отмена захвата клавиши
+                        self.snd.click()
+                    else:
+                        self._action("menu")
+                elif self.state == "win" and self.campaign_idx is not None:
                     self._action("campaign")   # Esc — к выбору уровней кампании
                 elif self.state in ("play", "win", "campaign"):
                     self._action("menu")
+            elif self.state == "settings":
+                self._settings_key(e)
             elif self.state == "campaign":
                 unl = self.camp["unlocked"]
                 self.camp_sel = max(0, min(unl - 1, self.camp_sel))
                 moved = None
-                if e.key == pygame.K_m or u == "ь":
+                if self._bound_action(e) == "sound":
                     self._action("sound")          # звук и на этом экране
                 elif e.key == pygame.K_LEFT:
                     moved = max(0, self.camp_sel - 1)
@@ -605,11 +649,12 @@ class Game:
                                pygame.K_SPACE):
                     self.snd.click()
                     self._action(self.menu_buttons[self.menu_sel].action)
-                elif (e.key == pygame.K_c or u == "с") \
-                        and self.data.get("save"):
-                    self._action("continue")
-                elif e.key == pygame.K_m or u == "ь":
-                    self._action("sound")
+                else:
+                    act = self._bound_action(e)
+                    if act == "continue" and self.data.get("save"):
+                        self._action("continue")
+                    elif act == "sound":
+                        self._action("sound")
             elif self.state == "play" and e.key in (pygame.K_LEFT,
                                                     pygame.K_RIGHT,
                                                     pygame.K_UP,
@@ -630,18 +675,20 @@ class Game:
                                                     pygame.K_KP_ENTER,
                                                     pygame.K_SPACE):
                 self._kb_activate()
-            elif self.state == "play" and (e.key == pygame.K_z or u == "я"):
-                self._action("undo")
-            elif self.state == "play" and (e.key == pygame.K_h or u == "р"):
-                self._action("hint")
-            elif self.state == "play" and (e.key == pygame.K_g or u == "п"):
-                self._action("ghost")
-            elif self.state in ("play", "win") and (e.key == pygame.K_r or u == "к"):
-                self._action("restart")
-            elif self.state in ("play", "win") and (e.key == pygame.K_n or u == "т"):
-                self._action("new")
-            elif e.key == pygame.K_m or u == "ь":
-                self._action("sound")
+            else:
+                act = self._bound_action(e)
+                if act == "undo" and self.state == "play":
+                    self._action("undo")
+                elif act == "hint" and self.state == "play":
+                    self._action("hint")
+                elif act == "ghost" and self.state == "play":
+                    self._action("ghost")
+                elif act == "restart" and self.state in ("play", "win"):
+                    self._action("restart")
+                elif act == "new" and self.state in ("play", "win"):
+                    self._action("new")
+                elif act == "sound" and self.state != "settings":
+                    self._action("sound")
 
     def _action(self, act):
         if isinstance(act, tuple) and act[0] == "diff":
@@ -713,6 +760,10 @@ class Game:
             self.flash = None
             self.state = "menu"
             self.menu_buttons = self._menu_buttons()
+        elif act == "settings":
+            self._open_settings()
+        elif act == "kb_reset":
+            self._kb_reset()
 
     def _flash_rect(self, rect, radius=12):
         """Красная вспышка на прямоугольнике: клик в запретное место."""
@@ -925,7 +976,7 @@ class Game:
         if self.state == "menu":
             self.menu_angle = (self.menu_angle + 24 * dt) % 360
             return
-        if self.state == "campaign":
+        if self.state in ("campaign", "settings"):
             return
         if self.hint:
             self.hint["t"] -= dt
@@ -980,6 +1031,8 @@ class Game:
         s.blit(self.bg, (0, 0))
         if self.state == "menu":
             self._draw_menu(s)
+        elif self.state == "settings":
+            self._draw_settings(s)
         elif self.state == "campaign":
             self._draw_campaign(s)
         else:
@@ -1055,10 +1108,149 @@ class Game:
                 self.data.get("score", 0), st.get("games", 0), st.get("wins", 0)),
             15, W - 40, self.fonts)   # счёт из рук может быть гигантским
         self._ctxt(s, 15, stat_line, SUB, (W // 2, H - 50))
-        self._ctxt(s, 16, "←→ — выбор · Enter — старт · в игре: стрелки — курсор · "
-                          "Shift+стрелка — сдвиг · Z / ПКМ — отмена · H — подсказка · "
-                          "G — цель · M — звук · Esc — меню",
+        self._ctxt(s, 16, "←→ — выбор · Enter — старт · C — продолжить · "
+                          "Esc — меню · настройка клавиш — в «Управлении»",
                    SUB, (W // 2, H - 26))
+
+    # ------------------------------------------------- экран настроек управления
+    def _open_settings(self):
+        """Вход на экран настроек: пересобираем строки и сбрасываем захват."""
+        self.state = "settings"
+        self.flash = None
+        self.sett_capture = None
+        self.sett_sel = 0
+        self.sett_buttons = [
+            Button((W // 2 - 350, H - 96, 225, 48), "Сбросить", "kb_reset", 18),
+            Button((W // 2 - 112, H - 96, 225, 48), "Меню (Esc)", "menu", 18),
+        ]
+        self._make_sett_rows()
+
+    def _make_sett_rows(self):
+        """Геометрия строк привязок (7 действий, шрифт 20)."""
+        self.sett_rows = []
+        top, rh = 190, 64
+        for i in range(len(KEYBIND_LABELS)):
+            self.sett_rows.append(pygame.Rect(W // 2 - 380, top + i * rh,
+                                              760, rh - 10))
+
+    def _start_capture(self):
+        """Клик/Enter на строке: начать прослушивание новой клавиши."""
+        if 0 <= self.sett_sel < len(KEYBIND_LABELS):
+            self.sett_capture = KEYBIND_LABELS[self.sett_sel][0]
+            self.snd.click()
+
+    def _settings_key(self, e):
+        """Клавиатура экрана настроек: навигация, захват клавиши, сброс."""
+        if self.sett_capture is not None:
+            # ожидаем любую клавишу, кроме Esc (Esc — отмена захвата);
+            # Shift/альт сами по себе не назначаем — они модификаторы
+            if e.key in (pygame.K_LSHIFT, pygame.K_RSHIFT,
+                         pygame.K_LALT, pygame.K_RALT,
+                         pygame.K_LCTRL, pygame.K_RCTRL,
+                         pygame.K_ESCAPE):
+                if e.key == pygame.K_ESCAPE:
+                    self.sett_capture = None
+                    self.snd.click()
+                return
+            # Del — отвязать клавишу: действие останется без горячей клавиши
+            if e.key == pygame.K_DELETE:
+                b = self.keybinds.get(self.sett_capture) or {}
+                b["key"], b["uni"] = 0, ""
+                self.keybinds[self.sett_capture] = b
+                self.sett_capture = None
+                self.data["keybinds"] = {
+                    act: dict(bd) for act, bd in self.keybinds.items()
+                    if bd["key"] > 0 and (bd["key"], bd.get("uni") or "")
+                    != KEYBIND_DEFS.get(act, (None, None))}
+                save_records(self.data)
+                self.snd.click()
+                return
+            # запрет дубликатов: клавиша уже занята другим действием
+            for act, b in self.keybinds.items():
+                if act != self.sett_capture and b["key"] == e.key:
+                    self.snd.deny()
+                    return
+            u = (getattr(e, "unicode", "") or "")
+            self.keybinds[self.sett_capture] = {"key": e.key, "uni": u}
+            self.sett_capture = None
+            self.data["keybinds"] = {
+                act: dict(b) for act, b in self.keybinds.items()
+                if (b["key"], b.get("uni") or "")
+                != KEYBIND_DEFS.get(act, (None, None))}
+            save_records(self.data)
+            self.snd.click()
+            return
+        n = len(KEYBIND_LABELS)
+        self.sett_sel = max(0, min(n - 1, self.sett_sel))
+        moved = None
+        if e.key in (pygame.K_LEFT, pygame.K_UP):
+            moved = self.sett_sel - 1
+        elif e.key in (pygame.K_RIGHT, pygame.K_DOWN):
+            moved = self.sett_sel + 1
+        elif e.key == pygame.K_HOME:
+            moved = 0
+        elif e.key == pygame.K_END:
+            moved = n - 1
+        if moved is not None:
+            if 0 <= moved < n:
+                self.sett_sel = moved
+                self.snd.click()
+            else:
+                self.snd.deny()
+        elif e.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+            self._start_capture()
+        else:
+            act = self._bound_action(e)
+            if act == "sound":
+                self._action("sound")
+
+    def _kb_reset(self):
+        """Сброс всех привязок к дефолтам."""
+        self.keybinds = default_keybinds()
+        self.data["keybinds"] = {}
+        save_records(self.data)
+        self.sett_capture = None
+        self.snd.click()
+
+    def _draw_settings(self, s):
+        s.blit(self.bg, (0, 0))
+        self._ctxt(s, 40, "УПРАВЛЕНИЕ", GOLD_L, (W // 2, 84), bold=True,
+                   shadow=True)
+        self._ctxt(s, 17, "Нажми Enter на действии (или кликни по строке), "
+                          "затем нажми новую клавишу. Esc — отмена.",
+                   SUB, (W // 2, 130))
+        self._ctxt(s, 15, "Стрелки — курсор · Shift+стрелка — сдвиг "
+                          "шестерёнки · Enter — сдвиг по стрелке "
+                          "(фиксировано)",
+                   SUB, (W // 2, 158))
+        # строки привязок
+        for i, (act, label) in enumerate(KEYBIND_LABELS):
+            rect = self.sett_rows[i]
+            hov = rect.collidepoint(self.mouse)
+            body = BTN_H if (hov or i == self.sett_sel) else (30, 36, 46)
+            pygame.draw.rect(s, body, rect, border_radius=12)
+            pygame.draw.rect(s, CELL_LN, rect, 2, border_radius=12)
+            if i == self.sett_sel and self.sett_capture is None:
+                pygame.draw.rect(s, GOLD_L, rect.inflate(8, 8), 2,
+                                 border_radius=16)
+            self._ctxt(s, 20, label, TEXT, (rect.left + 24, rect.centery),
+                       bold=True)
+            if self.sett_capture == act:
+                keytxt = "нажми клавишу…"
+                col = GOLD_L
+            else:
+                b = self.keybinds.get(act) or {}
+                keytxt = key_name(b.get("key", 0), b.get("uni") or "")
+                col = GOLD_L
+            img = self.fonts(20, keytxt, col, True)
+            s.blit(img, img.get_rect(midright=(rect.right - 24,
+                                               rect.centery)))
+        self._ctxt(s, 15, "Del на строке захвата — отвязать клавишу · "
+                          "«Сбросить» — вернуть все дефолты",
+                   SUB, (W // 2, H - 130))
+        for b in self.sett_buttons:
+            b.draw(s, self.mouse, self.fonts)
+        self._draw_flash(s)
 
     # ----------------------------------------------------- экран кампании
     def _campaign_cards(self):

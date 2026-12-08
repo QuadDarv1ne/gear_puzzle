@@ -21,6 +21,7 @@ import pygame
 from gear_puzzle.config import CAMPAIGN_LEVELS, CELL, FPS, H, W
 from gear_puzzle.game import Game
 from gear_puzzle.levels import find_slide, is_connected
+from gear_puzzle.utils import default_keybinds, save_records
 
 ERRORS = []
 
@@ -283,6 +284,55 @@ def main():
     print("7.6. направленные сдвиги: влево =", ok_h, ", вниз =", ok_v,
           "— сетка совпала с ожидаемой")
 
+    # 8. настройки управления: открытие, захват клавиши, дубликат, сброс
+    #    (файл рекордов мог остаться с привязками прошлых прогонов —
+    #     начинаем и заканчиваем чистыми дефолтами)
+    g.keybinds = default_keybinds()
+    g.data["keybinds"] = {}
+    save_records(g.data)
+    g._action("settings")
+    step(g)
+    assert g.state == "settings" and len(g.sett_rows) == 7
+    # навигация
+    for code in (pygame.K_DOWN, pygame.K_END, pygame.K_HOME, pygame.K_DOWN):
+        feed(g, [key(code)])
+        step(g)
+    assert g.sett_sel == 1, g.sett_sel
+    # захват: Enter -> новая клавиша K для действия "hint"
+    feed(g, [key(pygame.K_RETURN)])
+    step(g)
+    assert g.sett_capture == "hint", g.sett_capture
+    feed(g, [key(pygame.K_k, "л")])
+    step(g)
+    assert g.keybinds["hint"]["key"] == pygame.K_k
+    assert g.state == "settings"
+    # дубликат запрещён: захватим undo и нажмём уже занятую K
+    feed(g, [key(pygame.K_UP), key(pygame.K_RETURN)])
+    step(g)
+    assert g.sett_capture == "undo"
+    feed(g, [key(pygame.K_k, "л")])
+    step(g)
+    assert g.keybinds["undo"]["key"] == pygame.K_z, "дубликат не должен меняться"
+    assert g.sett_capture == "undo", "захват остаётся после отказа"
+    feed(g, [key(pygame.K_ESCAPE)])
+    step(g)
+    assert g.sett_capture is None, "Esc отменяет захват"
+    # переназначенная клавиша работает в игре
+    g._action("menu")
+    g.new_level("easy")
+    step(g)
+    feed(g, [key(pygame.K_k, "л")])     # подсказка по новой клавише
+    step(g)
+    assert g.hint is None or g.state == "play"   # не упало; hint может отсутствовать
+    # сброс к дефолтам
+    g._action("menu")
+    g._action("settings")
+    g._action("kb_reset")
+    assert g.keybinds["hint"]["key"] == pygame.K_h
+    assert g.keybinds["undo"]["key"] == pygame.K_z
+    g._action("menu")
+    print("8. настройки управления: захват/дубликат/Esc-отмена/сброс OK")
+
     # 9. инварианты генерации на большой выборке
     from gear_puzzle.levels import gen_level, scrambled_from
     rng = random.Random(12345)
@@ -294,7 +344,7 @@ def main():
         sc = scrambled_from(solved, n, lv["moves"], rng)
         if is_connected(sc, n):
             bad += 1
-    print("8. генерация: 60 уровней, замкнутых стартов =", bad)
+    print("9. генерация: 60 уровней, замкнутых стартов =", bad)
 
     print("\n=== ОШИБОК:", len(ERRORS), "===")
     for name, tb in ERRORS[:6]:

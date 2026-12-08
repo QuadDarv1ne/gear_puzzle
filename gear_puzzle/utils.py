@@ -5,7 +5,10 @@ import json
 import math
 import time as _time
 
-from .config import CAMPAIGN_LEVELS, DIFFS, RECORDS_PATH, SCORE_BASE, STAR_PAR
+import pygame
+
+from .config import (CAMPAIGN_LEVELS, DIFFS, KEYBIND_DEFS, RECORDS_PATH,
+                     SCORE_BASE, STAR_PAR)
 
 
 def pol(cx, cy, r, a):
@@ -101,6 +104,29 @@ def _norm_campaign(c):
     return c
 
 
+def _norm_keybinds(kb):
+    """Пользовательские привязки клавиш: только известные действия и
+    целые коды клавиш; битые записи отбрасываются (вернутся дефолты)."""
+    if not isinstance(kb, dict):
+        return {}
+    out = {}
+    for act, def_pair in KEYBIND_DEFS.items():
+        v = kb.get(act)
+        if isinstance(v, dict):
+            kcode = v.get("key")
+            kuni = v.get("uni")
+        else:
+            kcode, kuni = v, None
+        try:
+            kcode = int(kcode)
+        except (TypeError, ValueError):
+            continue
+        if kcode <= 0:
+            continue
+        out[act] = {"key": kcode, "uni": kuni if isinstance(kuni, str) else ""}
+    return out
+
+
 def load_records():
     """Рекорды и настройки (лежат рядом со скриптом)."""
     try:
@@ -121,12 +147,56 @@ def load_records():
             if not isinstance(data.get("campaign"), dict):
                 data["campaign"] = {}    # список/строка в файле — не прогресс
             _norm_campaign(data["campaign"])
+            data["keybinds"] = _norm_keybinds(data.get("keybinds"))
             return data
     except Exception:
         pass
     return {"records": {}, "sound": True, "ghost": True, "score": 0,
             "stats": {"games": 0, "wins": 0}, "last_diff": "normal",
+            "keybinds": {},
             "campaign": _norm_campaign({})}
+
+
+def default_keybinds():
+    """Действие -> {"key": код, "uni": юникод} — дефолты из KEYBIND_DEFS."""
+    return {act: {"key": code, "uni": uni}
+            for act, (code, uni) in KEYBIND_DEFS.items()}
+
+
+def key_name(code, uni=""):
+    """Человекочитаемое имя клавиши для интерфейса настроек."""
+    if code in (pygame.K_RETURN, pygame.K_KP_ENTER):
+        return "Enter"
+    if code == pygame.K_SPACE:
+        return "Пробел"
+    if code == pygame.K_ESCAPE:
+        return "Esc"
+    if code == pygame.K_LEFT:
+        return "←"
+    if code == pygame.K_RIGHT:
+        return "→"
+    if code == pygame.K_UP:
+        return "↑"
+    if code == pygame.K_DOWN:
+        return "↓"
+    if code == pygame.K_LSHIFT:
+        return "Shift"
+    if code == pygame.K_F11:
+        return "F11"
+    if code == pygame.K_DELETE:
+        return "Del"
+    if code == pygame.K_BACKSPACE:
+        return "Backspace"
+    if code == pygame.K_TAB:
+        return "Tab"
+    name = pygame.key.name(code)
+    # латинская буква: показать в верхнем регистре; pygame.key.name может
+    # вернуть локализованное имя — тогда показываем юникод раскладки
+    if len(name) == 1 and name.isascii() and name.isalpha():
+        return name.upper()
+    if uni:
+        return uni.upper()
+    return name
 
 
 def save_records(data):
