@@ -17,17 +17,22 @@ class Sounds:
         self.ok = False
         self.enabled = True
         self.whirr_ch = None
+        self.music_ch = None
+        self.music_vol = 0.5      # громкость музыки по умолчанию
         try:
             if np is None:
                 return
             if not pygame.mixer.get_init():
                 pygame.mixer.init(22050, -16, 2, 512)
-            pygame.mixer.set_reserved(1)   # канал 0 закреплён за гулом механизма
+            # каналы 0 и 1 закреплены: 0 — гул механизма, 1 — фоновая музыка;
+            # одноразовые звуки (клики, фанфары) их не займут
+            pygame.mixer.set_reserved(2)
             self.s_click = self._make_click()
             self.s_slide = self._make_slide()
             self.s_deny = self._make_deny()
             self.s_win = self._make_win()
             self.s_whirr = self._make_whirr()
+            self.s_music = self._make_music()
             self.ok = True
         except Exception:
             self.ok = False
@@ -92,6 +97,61 @@ class Sounds:
         w *= 0.75 + 0.25 * np.sin(2 * np.pi * 5 * t)  # 5 Гц — тоже целое число циклов
         return self._snd(w * 0.5)
 
+    def _make_music(self):
+        """Фоновая музыка: мягкий эмбиент-луп Am — F — C — G.
+
+        Тёплый пэд (мягкие гармоники, без резких атак) + редкие "капли"
+        пентатоники как капли воды. Длина 24 с; все частоты огибающих —
+        целые циклы на отрезке, поэтому стык бесшовный. Тихая: пик 0.30.
+        """
+        sr = 22050
+        bar = 6.0                       # 4 такта по 6 с = 24 c, стык бесшовный
+        t = np.arange(int(sr * 4 * bar)) / sr
+        buf = np.zeros_like(t)
+        # аккорд на такт (частоты целые циклы на 6 c: any f с шагом 1/6 Гц)
+        chords = [(220.0, 261.63, 329.63),      # Am
+                  (174.61, 220.0, 261.63),      # F
+                  (130.81, 196.0, 261.63),      # C
+                  (196.0, 246.94, 293.66)]      # G
+        for i, chord in enumerate(chords):
+            st = int(i * bar * sr)
+            en = min(len(buf), int((i + 1) * bar * sr) + int(sr * 2))
+            if st >= len(buf):
+                break
+            seg_t = t[:en - st]
+            pad = np.zeros_like(seg_t)
+            for f in chord:
+                # мягкий пэд: основная + приглушённые гармоники
+                pad += (np.sin(2 * np.pi * f * seg_t)
+                        + 0.35 * np.sin(2 * np.pi * 2 * f * seg_t)
+                        + 0.12 * np.sin(2 * np.pi * 3 * f * seg_t))
+            pad /= 3.0
+            # огибающая такта: целые циклы на bar -> бесшовность
+            env = 0.5 - 0.5 * np.cos(2 * np.pi * seg_t / bar)   # 1 цикл
+            # медленное "дыхание" 5 циклов на такт — тоже целое
+            env *= 0.8 + 0.2 * np.sin(2 * np.pi * 5 * seg_t / bar)
+            buf[st:en] += pad * env[:en - st]
+        # "капли" пентатоники: редкие колокольчики поверх пэда
+        rng = np.random.default_rng(11)
+        drops = [(440.0, 6.5), (523.25, 11.2), (659.25, 17.8), (587.33, 21.4),
+                 (440.0, 27.1), (523.25, 33.6)]
+        for f, at in drops:
+            st = int(at * sr)
+            dur = 3.0
+            tt = np.arange(int(sr * dur)) / sr
+            tone = (np.sin(2 * np.pi * f * tt)
+                    + 0.3 * np.sin(2 * np.pi * 2 * f * tt)) \
+                * np.exp(-2.2 * tt) \
+                * (0.5 - 0.5 * np.cos(2 * np.pi * tt / dur))
+            en = min(len(buf), st + len(tt))
+            buf[st:en] += tone[:en - st] * 0.18
+        buf /= np.max(np.abs(buf)) or 1.0
+        # фейд на стыке: первые/последние 30 мс без щелчка не нужны —
+        # сигнал и так начинается и кончается в нуле огибающих
+        pcm = (buf * 0.30 * 32000).astype(np.int16)
+        stereo = np.ascontiguousarray(np.column_stack([pcm, pcm]))
+        return pygame.sndarray.make_sound(stereo)
+
     # -- публичные ------------------------------------------------------
     def click(self):
         if self.ok and self.enabled:
@@ -127,8 +187,36 @@ class Sounds:
             self.whirr_ch.stop()
             self.whirr_ch = None
 
+    # -- фоновая музыка -------------------------------------------------
+    def start_music(self):
+        """Запустить музыкальный луп (если звук доступен и включён)."""
+        if not (self.ok and self.enabled):
+            return
+        if self.music_ch and self.music_ch.get_busy():
+            return
+        self.music_ch = pygame.mixer.Channel(1)
+        self.music_ch.play(self.s_music, loops=-1)
+        self.music_ch.set_volume(self.music_vol)
+
+    def stop_music(self):
+        if self.music_ch:
+            self.music_ch.stop()
+            self.music_ch = None
+
+    def set_music_volume(self, vol):
+        """Громкость музыки 0..1; при 0 канал останавливается."""
+        self.music_vol = max(0.0, min(1.0, float(vol)))
+        if self.music_ch:
+            if self.music_vol <= 0:
+                self.music_ch.stop()
+                self.music_ch = None
+            else:
+                self.music_ch.set_volume(self.music_vol)
+        return self.music_vol
+
     def toggle(self):
         self.enabled = not self.enabled
         if not self.enabled:
             self.stop_whirr()
+            self.stop_music()      # выключение звука глушит и музыку
         return self.enabled

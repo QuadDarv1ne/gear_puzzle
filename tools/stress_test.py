@@ -368,6 +368,35 @@ def main():
     print("8. настройки управления: захват/дубликат/Esc-отмена/сброс/"
           "отвязка/фиксированные OK")
 
+    # 8.5. фоновая музыка: −/+/0 меняют громкость, индикатор, сохранение,
+    #      возобновление после нуля
+    g.new_level("easy")
+    step(g)
+    v0 = g.snd.music_vol
+    feed(g, [key(pygame.K_EQUALS)])
+    step(g)
+    assert abs(g.snd.music_vol - min(1.0, v0 + 0.1)) < 1e-6, "плюс не поднял громкость"
+    assert g.music_hud_t > 0, "индикатор громкости не показан"
+    feed(g, [key(pygame.K_MINUS)])
+    step(g)
+    assert abs(g.snd.music_vol - v0) < 1e-6, "минус не вернул громкость"
+    feed(g, [key(pygame.K_0)])
+    step(g)
+    assert g.snd.music_vol == 0.0 and g.snd.music_ch is None, "ноль не заглушил музыку"
+    assert load_records().get("music_vol") == 0.0, "громкость не сохранена в records"
+    feed(g, [key(pygame.K_EQUALS)])
+    step(g)
+    assert abs(g.snd.music_vol - 0.1) < 1e-6, "плюс с нуля не поднял громкость"
+    assert g.snd.music_ch is not None and g.snd.music_ch.get_busy(), \
+        "музыка не возобновилась с нуля"
+    for _ in range(4):                   # 0.1 -> 0.5 клавишами, с сохранением
+        feed(g, [key(pygame.K_EQUALS)])
+        step(g)
+    assert abs(g.snd.music_vol - 0.5) < 1e-6
+    assert abs(load_records().get("music_vol") - 0.5) < 1e-6, \
+        "громкость не сохранилась в records"
+    print("8.5. музыка: -/+/0, индикатор, сохранение, возобновление OK")
+
     # 9. инварианты генерации на большой выборке
     from gear_puzzle.levels import gen_level, scrambled_from
     rng = random.Random(12345)

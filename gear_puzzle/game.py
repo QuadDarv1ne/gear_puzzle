@@ -43,8 +43,14 @@ class Game:
         self.records = self.data.get("records", {})
         # без numpy звуковой движок не поднялся — не делаем вид, что звук есть
         self.snd.enabled = bool(self.data.get("sound", True)) and self.snd.ok
+        # громкость фоновой музыки: сохранённая или 50%
+        self.snd.music_vol = max(0.0, min(1.0,
+                                          float(self.data.get("music_vol", 0.5))))
+        self.music_hud_t = 0.0        # сколько ещё показывать индикатор громкости
         self.show_ghost = bool(self.data.get("ghost", True))
         self.camp = self.data["campaign"]     # звёзды/рекорды/открытые уровни
+        if self.snd.enabled and self.snd.music_vol > 0:
+            self.snd.start_music()    # фоновая музыка с самого старта
 
         self.mouse = (0, 0)
         self.state = "menu"
@@ -300,6 +306,43 @@ class Game:
         for b in self.tool_buttons:
             if b.action == "sound":
                 b.label = self._sound_label()
+
+    def _music_volume_change(self, delta=None, mute=False):
+        """Изменить громкость музыки (−/+ шаг 10%, 0 — заглушить) и
+        показать индикатор поверх HUD."""
+        if not self.snd.ok:
+            self.snd.deny()
+            return
+        if mute:
+            vol = 0.0
+        elif delta is not None:
+            vol = self.snd.music_vol + delta
+        else:
+            vol = self.snd.music_vol
+        self.snd.set_music_volume(vol)
+        if self.snd.music_vol > 0 and self.snd.enabled:
+            self.snd.start_music()    # после заглушения/выключения звука
+        self.data["music_vol"] = round(self.snd.music_vol, 2)
+        save_records(self.data)
+        self.music_hud_t = 1.6
+        self.snd.click()
+
+    def _music_hud(self, s):
+        """Индикатор громкости музыки поверх HUD (появляется на 1.6 с)."""
+        if self.music_hud_t <= 0:
+            return
+        vol = self.snd.music_vol
+        label = "Музыка: {}%".format(round(vol * 100))
+        bar_w, bar_h = 180, 10
+        x = W - 336 - bar_w // 2 - 24
+        y = HUD_H + 12                   # под шапкой: не перекрывает кнопки
+        img = self.fonts(16, label, TEXT, True)
+        s.blit(img, img.get_rect(midright=(x - 12, y + bar_h // 2)))
+        pygame.draw.rect(s, HOLE, (x, y, bar_w, bar_h), border_radius=5)
+        fill_w = int(bar_w * vol)
+        if fill_w > 0:
+            pygame.draw.rect(s, GLOW, (x, y, fill_w, bar_h), border_radius=5)
+        pygame.draw.rect(s, CELL_LN, (x, y, bar_w, bar_h), 2, border_radius=5)
 
     def _update_chain(self):
         """Сколько шестерёнок сцеплено с мотором сейчас и сколько в сборке."""
@@ -632,6 +675,15 @@ class Game:
                             and self.sett_capture is not None):
                 self._toggle_fullscreen()
                 self._fit()
+            elif self.state == "settings" and self.sett_capture is not None:
+                # при захвате клавиши громкость не трогаем: −/+/0 это буквы/цифры
+                self._settings_key(e)
+            elif e.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
+                self._music_volume_change(delta=-0.1)
+            elif e.key in (pygame.K_EQUALS, pygame.K_PLUS, pygame.K_KP_PLUS):
+                self._music_volume_change(delta=0.1)
+            elif e.key == pygame.K_0 and self.state != "campaign":
+                self._music_volume_change(mute=True)   # 0 — мгновенно тихо
             elif e.key == pygame.K_ESCAPE:
                 if self.state == "settings":
                     if self.sett_capture is not None:
@@ -804,6 +856,9 @@ class Game:
             self.data["sound"] = enabled
             save_records(self.data)
             self._refresh_sound_chip()
+            if enabled and self.snd.music_vol > 0:
+                # звук вернули — музыка продолжается с того же лупа
+                self.snd.start_music()
             if enabled and self.state == "win":
                 # тот же тон, что звучал при победе, а не дефолтные 90 Гц
                 self.snd.start_whirr(getattr(self, "_win_hz", 90))
@@ -1009,6 +1064,8 @@ class Game:
     # ------------------------------------------------------------- обновление
     def update(self, dt):
         self.mouse = self._map_pos(pygame.mouse.get_pos())
+        if self.music_hud_t > 0:
+            self.music_hud_t = max(0.0, self.music_hud_t - dt)
         if self.flash:
             self.flash["t"] -= dt
             if self.flash["t"] <= 0:
@@ -1079,6 +1136,7 @@ class Game:
             self._draw_play(s)
             if self.state == "win":
                 self._draw_win(s)
+        self._music_hud(s)      # индикатор громкости — поверх любого экрана
 
     def _draw_menu(self, s):
         # логотип: две сцепленные шестерёнки
