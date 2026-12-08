@@ -171,18 +171,56 @@ def main():
             step(g)
     print("7. все клавиши во всех состояниях без исключений")
 
-    # 7.5. клавиатурное управление на доске: стрелки перемещают курсор,
-    #       Enter сдвигает шестерёнку — проверяем без исключений
+    # 7.5. клавиатурное управление на доске: Shift+стрелка катит шестерёнку,
+    #       стрелка ведёт курсор, Enter сдвигает по последней стрелке
     g.new_level("easy")
     step(g)
     # курсор изначально на первой золотой шестерёнке
     assert g.kb_cursor is not None, "kb_cursor не инициализирован"
+
+    def kshift(ddir):
+        code = {(1, 0): pygame.K_DOWN, (-1, 0): pygame.K_UP,
+                (0, 1): pygame.K_RIGHT, (0, -1): pygame.K_LEFT}[ddir]
+        return pygame.event.Event(pygame.KEYDOWN, key=code, unicode="",
+                                  mod=pygame.KMOD_SHIFT)
+
+    def kb_slide_once(gg):
+        for ddir in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            cell = gg.kb_cursor
+            if gg.grid.get(cell) == "gear" and \
+                    find_slide(gg.grid, gg.n, cell, ddir):
+                feed(gg, [kshift(ddir)])
+                if gg.anim:
+                    gg.anim["t"] = gg.anim["dur"]
+                step(gg)
+                return True
+        return False
+
+    # Shift+стрелка в направлении реального хода обязана сдвинуть шестерёнку
+    slides_by_kb = 0
+    for _ in range(10):
+        g.new_level("easy")
+        step(g)
+        if kb_slide_once(g) and g.moves == 1:
+            slides_by_kb += 1
+    assert slides_by_kb >= 5, \
+        "Shift+стрелка не сдвигает шестерёнку (сдвигов: {})".format(slides_by_kb)
+
+    # стрелки без Shift — курсор ходит по доске, ходы не тратятся
+    moves_before = g.moves
     for code in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP, pygame.K_DOWN):
-        for _ in range(20):
+        for _ in range(10):
             feed(g, [key(code)])
             step(g)
+    assert g.moves == moves_before, \
+        "стрелка без Shift потратила ход ({} -> {})".format(
+            moves_before, g.moves)
+    # Shift+стрелка там, где хода нет — отказ без исключения
+    for ddir in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        feed(g, [kshift(ddir)])
+        step(g)
     # Enter должен либо сдвинуть шестерёнку, либо показать отказ (без исключения)
-    for _ in range(20):
+    for _ in range(10):
         feed(g, [key(pygame.K_RETURN)])
         step(g)
     # синхронизация курсора: клик мышью перемещает kb_cursor
@@ -191,7 +229,59 @@ def main():
         feed(g, [click(pos)])
         step(g)
     assert g.kb_cursor is not None, "kb_cursor не обновлён кликом"
-    print("7.5. клавиатурный курсор на доске: стрелки + Enter + клик OK")
+    print("7.5. Shift+стрелка катит шестерёнку: сдвигов =", slides_by_kb,
+          "/ 10; стрелки-курсор ходы не тратят; Enter + клик OK")
+
+    # 7.6. направленные сдвиги: клик по половине клетки катит шестерёнку
+    #       в эту сторону — горизонтальный сдвиг больше не теряется
+    from gear_puzzle.levels import apply_slide
+
+    def finish_anim(gg):
+        if gg.anim:
+            gg.anim["t"] = gg.anim["dur"]
+        step(gg)
+
+    def try_direction(gg, ddir, frac):
+        """Клик по части клетки шестерёнки со сдвигом ddir; True — сетка
+        после клика в точности совпала с ожидаемой для этого направления."""
+        target = None
+        for p, v in gg.grid.items():
+            if v == "gear" and find_slide(gg.grid, gg.n, p, ddir):
+                target = p
+                break
+        if target is None:
+            return None
+        r, c = target
+        before = dict(gg.grid)
+        pairs = find_slide(gg.grid, gg.n, target, ddir)
+        expected = dict(before)
+        apply_slide(expected, {}, pairs)
+        cx = gg.bx + c * CELL + CELL / 2 + ddir[1] * CELL * frac
+        cy = gg.by + r * CELL + CELL / 2 + ddir[0] * CELL * frac
+        feed(gg, [click((cx, cy))])
+        finish_anim(gg)
+        if gg.state != "play":
+            return None
+        return gg.grid == expected
+
+    ok_h = ok_v = 0
+    for _attempt in range(50):
+        g.new_level("easy")
+        step(g)
+        res = try_direction(g, (0, -1), -0.25)   # клик по левой четверти
+        if res:
+            ok_h += 1
+        g.new_level("easy")
+        step(g)
+        res = try_direction(g, (1, 0), 0.25)     # клик по нижней четверти
+        if res:
+            ok_v += 1
+        if ok_h >= 2 and ok_v >= 2:
+            break
+    assert ok_h >= 1, "клик по левой половине не дал горизонтального сдвига"
+    assert ok_v >= 1, "клик по нижней половине не дал вертикального сдвига"
+    print("7.6. направленные сдвиги: влево =", ok_h, ", вниз =", ok_v,
+          "— сетка совпала с ожидаемой")
 
     # 9. инварианты генерации на большой выборке
     from gear_puzzle.levels import gen_level, scrambled_from

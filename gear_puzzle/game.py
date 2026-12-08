@@ -83,6 +83,7 @@ class Game:
         self.history = []
         self.hint = None
         self.kb_cursor = None         # курсор клавиатуры на доске (r, c)
+        self.kb_dir = None            # направление последней стрелки (dr, dc)
         self.tool_buttons = []
         self.chain_len = 0
         self.chain_goal = 1
@@ -499,7 +500,14 @@ class Game:
                 self.kb_cursor = cell            # мышь и клавиатура — один курсор
                 v = self.grid.get(cell)
                 if v == "gear":
-                    pairs = find_slide(self.grid, self.n, cell)
+                    # направление подсказывает сама точка клика: верх/низ/
+                    # лево/право от центра клетки — куда катить шестерёнку
+                    direction = self._click_direction(e.pos, cell)
+                    pairs = find_slide(self.grid, self.n, cell, direction)
+                    if not pairs:
+                        # в эту сторону хода нет — пробуем ближайшую пустоту,
+                        # чтобы клик по центру клетки работал как раньше
+                        pairs = find_slide(self.grid, self.n, cell)
                     if pairs:
                         self._do_slide(pairs)
                     else:
@@ -615,7 +623,9 @@ class Game:
                     dc = -1
                 elif e.key == pygame.K_RIGHT:
                     dc = 1
-                self._kb_move(dr, dc)
+                # Shift+стрелка — сдвиг шестерёнки; стрелка — навигация курсора
+                shift = bool(getattr(e, "mod", 0) & pygame.KMOD_SHIFT)
+                self._kb_move(dr, dc, shift=shift)
             elif self.state == "play" and e.key in (pygame.K_RETURN,
                                                     pygame.K_KP_ENTER,
                                                     pygame.K_SPACE):
@@ -734,9 +744,12 @@ class Game:
                     return (r, c)
         return None
 
-    def _kb_move(self, dr, dc):
-        """Сдвинуть клавиатурный курсор на доске; при отсутствии — на первую
-        золотую шестерёнку. Курсор всегда остаётся в пределах доски."""
+    def _kb_move(self, dr, dc, shift=False):
+        """Стрелки на доске: без Shift — перемещение клавиатурного курсора
+        (в пределах доски); с Shift — покатить золотую шестерёнку под
+        курсором в этом направлении (курсор следует за ней). Направление
+        запоминается и для Enter."""
+        self.kb_dir = (dr, dc)
         if self.state != "play" or self.anim:
             return
         if self.kb_cursor is None:
@@ -744,15 +757,31 @@ class Game:
             if self.kb_cursor is not None:
                 self.snd.click()
             return
-        r = min(self.n - 1, max(0, self.kb_cursor[0] + dr))
-        c = min(self.n - 1, max(0, self.kb_cursor[1] + dc))
-        if (r, c) != self.kb_cursor:
-            self.kb_cursor = (r, c)
+        cell = self.kb_cursor
+        if shift:
+            if self.grid.get(cell) == "gear":
+                pairs = find_slide(self.grid, self.n, cell, (dr, dc))
+                if pairs:
+                    # pairs[-1] — сдвиг самой шестерёнки под курсором в
+                    # соседнюю клетку по направлению; курсор едет вместе с ней
+                    self.kb_cursor = pairs[-1][1]
+                    self._do_slide(pairs)
+                else:
+                    self.snd.deny()
+                    self._flash_cell(cell)   # в эту сторону хода нет
+                return
+            # под курсором не шестерёнка — Shift не имеет смысла, просто
+            # ведём курсор дальше (навигация без наказания)
+        nr = min(self.n - 1, max(0, cell[0] + dr))
+        nc = min(self.n - 1, max(0, cell[1] + dc))
+        if (nr, nc) != cell:
+            self.kb_cursor = (nr, nc)
             self.snd.click()
 
     def _kb_activate(self):
         """Enter/пробел на доске: сдвинуть золотую шестерёнку под курсором
-        так же, как это делает клик мышью."""
+        в направлении последней стрелки (как клик по половине клетки).
+        Без направления — ближайшая пустая клетка, как раньше."""
         if self.state != "play" or self.anim:
             return
         cell = self.kb_cursor if self.kb_cursor is not None \
@@ -763,15 +792,18 @@ class Game:
         self.kb_cursor = cell
         v = self.grid.get(cell)
         if v == "gear":
-            pairs = find_slide(self.grid, self.n, cell)
+            pairs = find_slide(self.grid, self.n, cell, self.kb_dir)
+            if not pairs:
+                pairs = find_slide(self.grid, self.n, cell)
             if pairs:
+                self.kb_cursor = pairs[-1][1]   # курсор следует за шестерёнкой
                 self._do_slide(pairs)
             else:
                 self.snd.deny()
                 self._flash_cell(cell)      # шестерёнка не может сдвинуться
-        elif v is not None:
+        else:
             self.snd.deny()
-            self._flash_cell(cell)          # закреплена/мотор/выход
+            self._flash_cell(cell)   # пустая/закреплённая — честный отклик
 
     def _do_slide(self, pairs):
         self.history.append((dict(self.grid), dict(self.angles), self.moves))
@@ -1023,8 +1055,8 @@ class Game:
                 self.data.get("score", 0), st.get("games", 0), st.get("wins", 0)),
             15, W - 40, self.fonts)   # счёт из рук может быть гигантским
         self._ctxt(s, 15, stat_line, SUB, (W // 2, H - 50))
-        self._ctxt(s, 16, "←→ — выбор · Enter — старт · в игре: стрелки — курсор, "
-                          "Enter — сдвиг · Z / ПКМ — отмена · H — подсказка · "
+        self._ctxt(s, 16, "←→ — выбор · Enter — старт · в игре: стрелки — курсор · "
+                          "Shift+стрелка — сдвиг · Z / ПКМ — отмена · H — подсказка · "
                           "G — цель · M — звук · Esc — меню",
                    SUB, (W // 2, H - 26))
 
@@ -1352,13 +1384,30 @@ class Game:
             wx, wy = pol(x2, y2, 11, a + da)
             pygame.draw.line(s, GOLD_L, (x2, y2), (wx, wy), 3)
 
+    def _click_direction(self, pos, cell):
+        """Направление сдвига по точке внутри клетки: верх/низ/лево/право
+        от центра — та же логика, что у клика мышью (для превью hover)."""
+        cx = self.bx + cell[1] * CELL + CELL / 2
+        cy = self.by + cell[0] * CELL + CELL / 2
+        dx, dy = pos[0] - cx, pos[1] - cy
+        if dx == 0 and dy == 0:
+            return None
+        if abs(dy) >= abs(dx):
+            return (1, 0) if dy > 0 else (-1, 0)
+        return (0, 1) if dx > 0 else (0, -1)
+
     def _draw_hover(self, s, ox, oy):
         if self.state != "play" or self.anim:
             return
         cell = self._cell_at(self.mouse)
         if not cell or self.grid.get(cell) != "gear":
             return
-        pairs = find_slide(self.grid, self.n, cell)
+        # превью того сдвига, который произойдёт при клике здесь:
+        # направление — по половине клетки под курсором
+        direction = self._click_direction(self.mouse, cell)
+        pairs = find_slide(self.grid, self.n, cell, direction)
+        if not pairs:
+            pairs = find_slide(self.grid, self.n, cell)
         if not pairs:
             return
         # подсвечиваем весь сдвигаемый ряд
@@ -1367,7 +1416,7 @@ class Game:
                                CELL - 8, CELL - 8)
             pygame.draw.rect(s, GOLD_L, rect, 3, border_radius=10)
         # стрелка от выбранной шестерёнки к пустой клетке
-        self._draw_move_arrow(s, ox, oy, cell)
+        self._draw_move_arrow(s, ox, oy, cell, direction)
 
     def _draw_kb_cursor(self, s, ox, oy):
         """Клавиатурный курсор: уголки по краям клетки (отличается от
@@ -1386,10 +1435,11 @@ class Game:
                              (rect.right, rect.bottom, -1, -1)):
             pygame.draw.line(s, GOLD_L, (x, y), (x + dx * L, y), 3)
             pygame.draw.line(s, GOLD_L, (x, y), (x, y + dy * L), 3)
-        # если под курсором золотая шестерёнка — показать стрелку возможного
-        # сдвига (как при наведении мышью), чтобы Enter был предсказуем
+        # если под курсором золотая шестерёнка — показать стрелку сдвига
+        # в направлении последней стрелки: её сделает Shift+стрелка
+        # (или Enter). Курсор-уголки — только навигация.
         if self.grid.get(self.kb_cursor) == "gear":
-            self._draw_move_arrow(s, ox, oy, self.kb_cursor)
+            self._draw_move_arrow(s, ox, oy, self.kb_cursor, self.kb_dir)
 
     def _draw_flash(self, s):
         if not self.flash:
