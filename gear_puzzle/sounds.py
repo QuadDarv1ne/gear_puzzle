@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Синтезированный звук: клики, скольжение, фанфары и гул механизма.
+"""Звук игры: клики, скольжение, фанфары, гул механизма и фоновая музыка.
 
-Звук включается автоматически, если установлен numpy (pip install numpy).
-Фоновая музыка — MP3-треки из gear_puzzle/music (меню / настройки / игра);
-если треки недоступны, играет синтезированный эмбиент-луп.
+Эффекты синтезируются и требуют numpy (pip install numpy); фоновая музыка —
+MP3-треки из gear_puzzle/music (меню / настройки / игра) — играет через
+встроенный микшер и без numpy. Если треков нет, музыка тоже синтезируется
+(тогда нужен numpy).
 """
 
 import os
@@ -18,7 +19,7 @@ except ImportError:
 
 class Sounds:
     def __init__(self):
-        self.ok = False
+        self.ok = False           # синтез эффектов доступен (numpy есть)
         self.enabled = True
         self.whirr_ch = None
         self.music_ch = None
@@ -26,6 +27,8 @@ class Sounds:
         # MP3-треки: {"menu": путь, "settings": путь, "play": путь} или {}
         self.tracks = self._find_tracks()
         self.track = None         # имя текущего трека ("menu"/"settings"/"play")
+        # музыка доступна, если есть треки (numpy не нужен) или numpy для лупа
+        self.music_ok = bool(self.tracks) or np is not None
         try:
             if np is None:
                 return
@@ -150,7 +153,6 @@ class Sounds:
             env *= 0.8 + 0.2 * np.sin(2 * np.pi * 5 * seg_t / bar)
             buf[st:en] += pad * env[:en - st]
         # "капли" пентатоники: редкие колокольчики поверх пэда
-        rng = np.random.default_rng(11)
         drops = [(440.0, 6.5), (523.25, 11.2), (659.25, 17.8), (587.33, 21.4),
                  (440.0, 27.1), (523.25, 33.6)]
         for f, at in drops:
@@ -213,7 +215,7 @@ class Sounds:
         или "play" (игра). Смена темы перезапускает музыку с нового трека;
         та же тема — ничего не делает (музыка продолжается).
         """
-        if not (self.ok and self.enabled):
+        if not (self.music_ok and self.enabled):
             return
         track = track if track in self.tracks else None
         if track and track == self.track:

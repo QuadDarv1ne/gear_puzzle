@@ -41,8 +41,10 @@ class Game:
         self.snd = Sounds()
         self.data = load_records()
         self.records = self.data.get("records", {})
-        # без numpy звуковой движок не поднялся — не делаем вид, что звук есть
-        self.snd.enabled = bool(self.data.get("sound", True)) and self.snd.ok
+        # без numpy звуковой движок эффектов не поднялся; музыка (MP3-треки)
+        # от numpy не зависит — доступность музыки считает сам Sounds
+        self.snd.enabled = bool(self.data.get("sound", True)) and \
+            (self.snd.ok or self.snd.music_ok)
         # громкость фоновой музыки: сохранённая или 50%
         self.snd.music_vol = max(0.0, min(1.0,
                                           float(self.data.get("music_vol", 0.5))))
@@ -51,7 +53,6 @@ class Game:
         self.camp = self.data["campaign"]     # звёзды/рекорды/открытые уровни
         if self.snd.enabled and self.snd.music_vol > 0:
             self.snd.start_music("menu")   # фоновая музыка с самого старта
-
         self.mouse = (0, 0)
         self.state = "menu"
         self.menu_angle = 0.0
@@ -258,7 +259,7 @@ class Game:
     def _sound_label(self):
         """Метка чипа звука: честная, даже если numpy не установлен.
         Клавиша в подписи — текущая из настроек управления."""
-        if not self.snd.ok:
+        if not self.snd.ok and not self.snd.music_ok:
             return "Звук: нет numpy"
         return "Звук: {}{}".format("вкл" if self.snd.enabled else "выкл",
                                    self._bind_suffix("sound"))
@@ -288,7 +289,8 @@ class Game:
         y = self.by + self.n * CELL + 30
         labels = [("Подсказка" + self._bind_suffix("hint"), "hint", False),
                   ("Цель" + self._bind_suffix("ghost"), "ghost", False),
-                  (self._sound_label(), "sound", not self.snd.ok),
+                  (self._sound_label(), "sound",
+                   not (self.snd.ok or self.snd.music_ok)),
                   ("Отмена" + self._bind_suffix("undo"), "undo", False)]
         w, gap = 178, 14
         total = w * len(labels) + gap * (len(labels) - 1)
@@ -310,7 +312,7 @@ class Game:
     def _music_volume_change(self, delta=None, mute=False):
         """Изменить громкость музыки (−/+ шаг 10%, 0 — заглушить) и
         показать индикатор поверх HUD."""
-        if not self.snd.ok:
+        if not self.snd.ok and not self.snd.music_ok:
             self.snd.deny()
             return
         if mute:
@@ -853,9 +855,9 @@ class Game:
             save_records(self.data)
             self.snd.click()
         elif act == "sound":
-            if not self.snd.ok:
-                # без numpy звук невозможен: чип неактивен, а клик — красная
-                # вспышка вместо бесполезного переключения
+            if not self.snd.ok and not self.snd.music_ok:
+                # ни numpy, ни треков — звук невозможен: чип неактивен,
+                # а клик — красная вспышка вместо бесполезного переключения
                 if self.state == "play":
                     for b in self.tool_buttons:
                         if b.action == "sound":
@@ -1075,7 +1077,7 @@ class Game:
         self.mouse = self._map_pos(pygame.mouse.get_pos())
         if self.music_hud_t > 0:
             self.music_hud_t = max(0.0, self.music_hud_t - dt)
-        if self.snd.ok and self.snd.enabled and self.snd.music_vol > 0:
+        if self.snd.music_ok and self.snd.enabled and self.snd.music_vol > 0:
             # смена экрана — смена музыкальной темы (та же тема = no-op)
             self.snd.start_music(self._music_track())
         if self.flash:

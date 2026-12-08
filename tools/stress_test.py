@@ -18,7 +18,7 @@ os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
 import pygame
 
-from gear_puzzle.config import CAMPAIGN_LEVELS, CELL, FPS, H, W
+from gear_puzzle.config import CAMPAIGN_LEVELS, CELL, H, W
 from gear_puzzle.game import Game
 from gear_puzzle.levels import find_slide, is_connected
 from gear_puzzle.utils import default_keybinds, save_records
