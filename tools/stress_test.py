@@ -331,7 +331,42 @@ def main():
     assert g.keybinds["hint"]["key"] == pygame.K_h
     assert g.keybinds["undo"]["key"] == pygame.K_z
     g._action("menu")
-    print("8. настройки управления: захват/дубликат/Esc-отмена/сброс OK")
+    # отвязка (Del) переживает пересоздание Game (аналог перезапуска):
+    # key=0 хранится в records, при загрузке не заменяется дефолтом
+    g._action("settings")
+    g.sett_sel = 1                     # "Подсказка"
+    g._start_capture()
+    feed(g, [key(pygame.K_DELETE)])
+    step(g)
+    assert g.keybinds["hint"]["key"] == 0, "Del не отвязал клавишу"
+    g2 = Game()
+    assert g2.keybinds["hint"]["key"] == 0, \
+        "отвязка не пережила перезапуск: {}".format(g2.keybinds["hint"])
+    feed(g2, [key(pygame.K_h, "р")])   # бывшая клавиша действия — ничего
+    step(g2)
+    assert g2.hint is None or g2.state != "play", "отвязанное действие сработало"
+    # фиксированные клавиши не назначаются (стрелки/Enter/пробел/F11)
+    g._start_capture()
+    assert g.sett_capture == "hint"
+    for code, uu in ((pygame.K_LEFT, ""), (pygame.K_SPACE, " "),
+                     (pygame.K_RETURN, "\r"), (pygame.K_F11, "")):
+        feed(g, [key(code, uu)])
+        step(g)
+        assert g.sett_capture == "hint", \
+            "фиксированная клавиша {} назначилась".format(code)
+        assert g.keybinds["hint"]["key"] == 0
+    # F11 при активном захвате не переключает полный экран
+    fs0 = bool(pygame.display.get_surface().get_flags() & pygame.FULLSCREEN)
+    feed(g, [key(pygame.K_F11)])
+    step(g)
+    fs1 = bool(pygame.display.get_surface().get_flags() & pygame.FULLSCREEN)
+    assert fs0 == fs1, "F11 переключил экран посреди захвата"
+    # назад к дефолтам и закрыть настройки
+    g._action("settings")
+    g._action("kb_reset")
+    g._action("menu")
+    print("8. настройки управления: захват/дубликат/Esc-отмена/сброс/"
+          "отвязка/фиксированные OK")
 
     # 9. инварианты генерации на большой выборке
     from gear_puzzle.levels import gen_level, scrambled_from

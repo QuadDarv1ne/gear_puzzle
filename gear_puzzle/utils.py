@@ -106,7 +106,8 @@ def _norm_campaign(c):
 
 def _norm_keybinds(kb):
     """Пользовательские привязки клавиш: только известные действия и
-    целые коды клавиш; битые записи отбрасываются (вернутся дефолты)."""
+    целые коды клавиш; битые записи отбрасываются (вернутся дефолты).
+    Запись с key=0 — осознанная отвязка действия, сохраняем её."""
     if not isinstance(kb, dict):
         return {}
     out = {}
@@ -121,7 +122,11 @@ def _norm_keybinds(kb):
             kcode = int(kcode)
         except (TypeError, ValueError):
             continue
-        if kcode <= 0:
+        if kcode < 0:
+            continue
+        if kcode == 0:
+            # отвязано пользователем (Del в настройках) — не возвращать дефолт
+            out[act] = {"key": 0, "uni": ""}
             continue
         out[act] = {"key": kcode, "uni": kuni if isinstance(kuni, str) else ""}
     return out
@@ -189,7 +194,10 @@ def key_name(code, uni=""):
         return "Backspace"
     if code == pygame.K_TAB:
         return "Tab"
+    # нумпад: pygame.key.name возвращает "[1]"/"[+]" — показываем красиво
     name = pygame.key.name(code)
+    if name.startswith("[") and name.endswith("]") and len(name) >= 3:
+        return "Num {}".format(name[1:-1])
     # латинская буква: показать в верхнем регистре; pygame.key.name может
     # вернуть локализованное имя — тогда показываем юникод раскладки
     if len(name) == 1 and name.isascii() and name.isalpha():

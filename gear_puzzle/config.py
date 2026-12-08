@@ -72,6 +72,15 @@ KEYBIND_LABELS = [
     ("continue", "Продолжить партию"),
 ]
 
+# клавиши, которые нельзя назначить на действие: они всегда обрабатываются
+# как фиксированные (навигация доски/меню, полный экран) и перехватываются
+# раньше проверки привязок — мёртвая привязка работала бы как запрет
+FIXED_KEYS = frozenset((
+    pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP, pygame.K_DOWN,
+    pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE,
+    pygame.K_ESCAPE, pygame.K_F11, pygame.K_f, pygame.K_DELETE,
+))
+
 
 # --------------------------------------------------------------------- палитра
 BG_TOP, BG_BOT = (30, 36, 46), (15, 19, 26)

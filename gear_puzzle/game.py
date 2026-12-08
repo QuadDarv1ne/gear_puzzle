@@ -8,12 +8,12 @@ import time as _time
 import pygame
 
 from .config import (BTN_H, CAMPAIGN_LEVELS, CELL, CELL_BG, DIFFS,
-                     DRIVER_STYLE, GEAR_R, GEAR_TEETH, GEAR_TOOTH, GOLD,
-                     GOLD_L, GOLD_STYLE, GLOW, GREEN, H, HOLE, HOLE_IN,
-                     KEYBIND_DEFS, KEYBIND_LABELS, HUD_H, PANEL_W, PASSABLE,
-                     PLATE, PLATE_D, RED, ROLL_DEG, SCREW, SIZE_KEY, STAR_PAR,
-                     STEEL, STEEL_D, STEEL_L, STEEL_O, STEEL_STYLE, SUB,
-                     TARGET_STYLE, TEXT, CELL_LN, W)
+                     DRIVER_STYLE, FIXED_KEYS, GEAR_R, GEAR_TEETH,
+                     GEAR_TOOTH, GOLD, GOLD_L, GOLD_STYLE, GLOW, GREEN, H,
+                     HOLE, HOLE_IN, KEYBIND_DEFS, KEYBIND_LABELS, HUD_H,
+                     PANEL_W, PASSABLE, PLATE, PLATE_D, RED, ROLL_DEG, SCREW,
+                     SIZE_KEY, STAR_PAR, STEEL, STEEL_D, STEEL_L, STEEL_O,
+                     STEEL_STYLE, SUB, TARGET_STYLE, TEXT, CELL_LN, W)
 from .graphics import (Button, _ellipsize, draw_star, load_font,
                        make_background, make_ghost, make_gear, make_glow,
                        make_ring_glow, make_shadow)
@@ -624,8 +624,12 @@ class Game:
             u = (getattr(e, "unicode", "") or "").lower()
             # F11 в любой раскладке; латинская F — только если это точно "f"
             # (в русской раскладке клавиша F — это буква "а", и полный экран
-            # не должен включаться при наборе текста)
-            if e.key == pygame.K_F11 or (e.key == pygame.K_f and u == "f"):
+            # не должен включаться при наборе текста). При активном захвате
+            # клавиши F11 не трогаем: полный экран не переключается посреди
+            # захвата и не назначается на действие (он фиксирован).
+            f11 = e.key == pygame.K_F11 or (e.key == pygame.K_f and u == "f")
+            if f11 and not (self.state == "settings"
+                            and self.sett_capture is not None):
                 self._toggle_fullscreen()
                 self._fit()
             elif e.key == pygame.K_ESCAPE:
@@ -1132,7 +1136,8 @@ class Game:
             "2. Шестерёнки в одном ряду с пустой клеткой сдвигаются всем рядом сразу.",
             "3. Серые шестерёнки с винтами закреплены намертво — их не сдвинуть.",
             "4. Собери непрерывную цепь от мотора до выхода с маховиком.",
-            "5. Пунктирные контуры — где шестерёнки должны стоять в итоге (G).",
+            "5. Пунктирные контуры — где шестерёнки должны стоять в итоге ({}).".format(
+                self._bind_name("ghost", "G")),
             "6. Цепь замкнётся — и механизм закрутится: маховик, поршень, лампа!",
         ]
         for i, line in enumerate(lines):
@@ -1196,13 +1201,22 @@ class Game:
                 b["key"], b["uni"] = 0, ""
                 self.keybinds[self.sett_capture] = b
                 self.sett_capture = None
+                # key=0 сохраняем: это факт отвязки (иначе после перезапуска
+                # действие вернулось бы к дефолту); дефолтный код не хранится —
+                # сравниваем только код: uni зависит от раскладки захвата
                 self.data["keybinds"] = {
                     act: dict(bd) for act, bd in self.keybinds.items()
-                    if bd["key"] > 0 and (bd["key"], bd.get("uni") or "")
-                    != KEYBIND_DEFS.get(act, (None, None))}
+                    if bd["key"] == 0 or act not in KEYBIND_DEFS
+                    or bd["key"] != KEYBIND_DEFS[act][0]}
                 save_records(self.data)
                 self._refresh_tool_chips()
                 self.snd.click()
+                return
+            # фиксированные клавиши не назначаются: они перехватываются
+            # раньше действий (стрелки/Enter — навигация доски, F11 — экран),
+            # и мёртвая привязка только путала бы
+            if e.key in FIXED_KEYS:
+                self.snd.deny()
                 return
             # запрет дубликатов: клавиша уже занята другим действием
             for act, b in self.keybinds.items():
@@ -1212,10 +1226,12 @@ class Game:
             u = (getattr(e, "unicode", "") or "")
             self.keybinds[self.sett_capture] = {"key": e.key, "uni": u}
             self.sett_capture = None
+            # дефолтный код не хранится: uni зависит от раскладки захвата,
+            # а работает код клавиши (юникод-совпадение проверяется отдельно)
             self.data["keybinds"] = {
                 act: dict(b) for act, b in self.keybinds.items()
-                if (b["key"], b.get("uni") or "")
-                != KEYBIND_DEFS.get(act, (None, None))}
+                if b["key"] == 0 or act not in KEYBIND_DEFS
+                or b["key"] != KEYBIND_DEFS[act][0]}
             save_records(self.data)
             self._refresh_tool_chips()
             self.snd.click()
@@ -1262,7 +1278,7 @@ class Game:
                    SUB, (W // 2, 130))
         self._ctxt(s, 15, "Стрелки — курсор · Shift+стрелка — сдвиг "
                           "шестерёнки · Enter — сдвиг по стрелке "
-                          "(фиксированы)",
+                          "(фиксированы, не назначаются)",
                    SUB, (W // 2, 158))
         # строки привязок
         for i, (act, label) in enumerate(KEYBIND_LABELS):
