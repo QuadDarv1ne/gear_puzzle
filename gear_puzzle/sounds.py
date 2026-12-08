@@ -2,7 +2,11 @@
 """Синтезированный звук: клики, скольжение, фанфары и гул механизма.
 
 Звук включается автоматически, если установлен numpy (pip install numpy).
+Фоновая музыка — MP3-треки из gear_puzzle/music (меню / настройки / игра);
+если треки недоступны, играет синтезированный эмбиент-луп.
 """
+
+import os
 
 import pygame
 
@@ -19,6 +23,9 @@ class Sounds:
         self.whirr_ch = None
         self.music_ch = None
         self.music_vol = 0.5      # громкость музыки по умолчанию
+        # MP3-треки: {"menu": путь, "settings": путь, "play": путь} или {}
+        self.tracks = self._find_tracks()
+        self.track = None         # имя текущего трека ("menu"/"settings"/"play")
         try:
             if np is None:
                 return
@@ -36,6 +43,17 @@ class Sounds:
             self.ok = True
         except Exception:
             self.ok = False
+
+    @staticmethod
+    def _find_tracks():
+        """MP3-треки рядом с пакетом: music/menu|settings|play.mp3."""
+        base = os.path.dirname(os.path.abspath(__file__))
+        out = {}
+        for name in ("menu", "settings", "play"):
+            p = os.path.join(base, "music", name + ".mp3")
+            if os.path.isfile(p):
+                out[name] = p
+        return out
 
     # -- синтез ---------------------------------------------------------
     def _snd(self, mono):
@@ -188,11 +206,25 @@ class Sounds:
             self.whirr_ch = None
 
     # -- фоновая музыка -------------------------------------------------
-    def start_music(self):
-        """Запустить музыкальный луп (если звук доступен и включён)."""
+    def start_music(self, track="menu"):
+        """Запустить фоновую музыку (MP3-трек или синтезированный луп).
+
+        track — желаемая тема: "menu" (меню/кампания), "settings" (настройки)
+        или "play" (игра). Смена темы перезапускает музыку с нового трека;
+        та же тема — ничего не делает (музыка продолжается).
+        """
         if not (self.ok and self.enabled):
             return
+        track = track if track in self.tracks else None
+        if track and track == self.track:
+            return                   # уже играет нужный трек
         if self.music_ch and self.music_ch.get_busy():
+            self.music_ch.stop()     # смена трека: гасим синтез-луп
+        self.track = track
+        if track:
+            pygame.mixer.music.load(self.tracks[track])
+            pygame.mixer.music.set_volume(self.music_vol)
+            pygame.mixer.music.play(loops=-1)
             return
         self.music_ch = pygame.mixer.Channel(1)
         self.music_ch.play(self.s_music, loops=-1)
@@ -202,17 +234,34 @@ class Sounds:
         if self.music_ch:
             self.music_ch.stop()
             self.music_ch = None
+        if self.track:
+            pygame.mixer.music.stop()
+            self.track = None
 
     def set_music_volume(self, vol):
-        """Громкость музыки 0..1; при 0 канал останавливается."""
+        """Громкость музыки 0..1; при 0 музыка останавливается."""
         self.music_vol = max(0.0, min(1.0, float(vol)))
-        if self.music_ch:
-            if self.music_vol <= 0:
+        if self.music_vol <= 0:
+            # тишина: гасим и трек, и синтез-луп, чтобы автопродолжение
+            # в update() не подняло музыку снова
+            if self.music_ch:
                 self.music_ch.stop()
                 self.music_ch = None
-            else:
-                self.music_ch.set_volume(self.music_vol)
+            if self.track:
+                pygame.mixer.music.stop()
+                self.track = None
+            return self.music_vol
+        if self.track:
+            pygame.mixer.music.set_volume(self.music_vol)
+        if self.music_ch:
+            self.music_ch.set_volume(self.music_vol)
         return self.music_vol
+
+    def music_busy(self):
+        """Играет ли сейчас фоновая музыка (любая)."""
+        if self.track:
+            return pygame.mixer.music.get_busy()
+        return bool(self.music_ch and self.music_ch.get_busy())
 
     def toggle(self):
         self.enabled = not self.enabled

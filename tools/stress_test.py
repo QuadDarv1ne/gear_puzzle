@@ -369,9 +369,23 @@ def main():
           "отвязка/фиксированные OK")
 
     # 8.5. фоновая музыка: −/+/0 меняют громкость, индикатор, сохранение,
-    #      возобновление после нуля
+    #      возобновление после нуля; MP3-треки переключаются по экранам.
+    #      Секция самодостаточна: включает звук и громкость сама (прошлые
+    #      секции и мусорный records могли оставить тишину).
     g.new_level("easy")
     step(g)
+    if not g.snd.enabled:                # звук мог быть выключен секцией 7
+        g.handle_event(key(pygame.K_m, "ь"))
+        step(g)
+    if g.snd.music_vol == 0.0:           # тишина из records — поднять до 50%
+        for _ in range(5):
+            feed(g, [key(pygame.K_EQUALS)])
+            step(g)
+    assert g.snd.enabled and g.snd.music_vol > 0, "не удалось включить музыку"
+    if g.snd.track != "play":
+        g.snd.start_music("play")        # трек под текущий экран
+        step(g)
+    assert g.snd.track == "play", "в игре должен играть трек play"
     v0 = g.snd.music_vol
     feed(g, [key(pygame.K_EQUALS)])
     step(g)
@@ -383,11 +397,12 @@ def main():
     feed(g, [key(pygame.K_0)])
     step(g)
     assert g.snd.music_vol == 0.0 and g.snd.music_ch is None, "ноль не заглушил музыку"
+    assert g.snd.track is None, "ноль не сбросил трек"
     assert load_records().get("music_vol") == 0.0, "громкость не сохранена в records"
     feed(g, [key(pygame.K_EQUALS)])
     step(g)
     assert abs(g.snd.music_vol - 0.1) < 1e-6, "плюс с нуля не поднял громкость"
-    assert g.snd.music_ch is not None and g.snd.music_ch.get_busy(), \
+    assert g.snd.track == "play" and pygame.mixer.music.get_busy(), \
         "музыка не возобновилась с нуля"
     for _ in range(4):                   # 0.1 -> 0.5 клавишами, с сохранением
         feed(g, [key(pygame.K_EQUALS)])
@@ -395,7 +410,18 @@ def main():
     assert abs(g.snd.music_vol - 0.5) < 1e-6
     assert abs(load_records().get("music_vol") - 0.5) < 1e-6, \
         "громкость не сохранилась в records"
-    print("8.5. музыка: -/+/0, индикатор, сохранение, возобновление OK")
+    # смена темы по экранам: меню -> menu, настройки -> settings, игра -> play
+    g._action("menu")
+    step(g)
+    assert g.snd.track == "menu", "в меню должен играть трек menu"
+    g._action("settings")
+    step(g)
+    assert g.snd.track == "settings", "в настройках должен играть трек settings"
+    g._action("menu")
+    g.new_level("easy")
+    step(g)
+    assert g.snd.track == "play"
+    print("8.5. музыка: -/+/0, индикатор, сохранение, возобновление, темы OK")
 
     # 9. инварианты генерации на большой выборке
     from gear_puzzle.levels import gen_level, scrambled_from

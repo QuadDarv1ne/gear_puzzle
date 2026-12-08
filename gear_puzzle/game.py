@@ -50,7 +50,7 @@ class Game:
         self.show_ghost = bool(self.data.get("ghost", True))
         self.camp = self.data["campaign"]     # звёзды/рекорды/открытые уровни
         if self.snd.enabled and self.snd.music_vol > 0:
-            self.snd.start_music()    # фоновая музыка с самого старта
+            self.snd.start_music("menu")   # фоновая музыка с самого старта
 
         self.mouse = (0, 0)
         self.state = "menu"
@@ -321,11 +321,20 @@ class Game:
             vol = self.snd.music_vol
         self.snd.set_music_volume(vol)
         if self.snd.music_vol > 0 and self.snd.enabled:
-            self.snd.start_music()    # после заглушения/выключения звука
+            # после заглушения/выключения звука — тема по текущему экрану
+            self.snd.start_music(self._music_track())
         self.data["music_vol"] = round(self.snd.music_vol, 2)
         save_records(self.data)
         self.music_hud_t = 1.6
         self.snd.click()
+
+    def _music_track(self):
+        """Тема фоновой музыки по текущему состоянию игры."""
+        if self.state == "settings":
+            return "settings"
+        if self.state in ("menu", "campaign"):
+            return "menu"
+        return "play"                    # игра и экран победы
 
     def _music_hud(self, s):
         """Индикатор громкости музыки поверх HUD (появляется на 1.6 с)."""
@@ -857,8 +866,8 @@ class Game:
             save_records(self.data)
             self._refresh_sound_chip()
             if enabled and self.snd.music_vol > 0:
-                # звук вернули — музыка продолжается с того же лупа
-                self.snd.start_music()
+                # звук вернули — музыка продолжается с темы текущего экрана
+                self.snd.start_music(self._music_track())
             if enabled and self.state == "win":
                 # тот же тон, что звучал при победе, а не дефолтные 90 Гц
                 self.snd.start_whirr(getattr(self, "_win_hz", 90))
@@ -1066,6 +1075,9 @@ class Game:
         self.mouse = self._map_pos(pygame.mouse.get_pos())
         if self.music_hud_t > 0:
             self.music_hud_t = max(0.0, self.music_hud_t - dt)
+        if self.snd.ok and self.snd.enabled and self.snd.music_vol > 0:
+            # смена экрана — смена музыкальной темы (та же тема = no-op)
+            self.snd.start_music(self._music_track())
         if self.flash:
             self.flash["t"] -= dt
             if self.flash["t"] <= 0:
