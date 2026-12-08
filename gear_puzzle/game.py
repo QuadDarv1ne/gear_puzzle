@@ -69,11 +69,7 @@ class Game:
             Button((W - 226, 14, 102, 36), "Заново", "restart", 18),
             Button((W - 116, 14, 102, 36), "Новая", "new", 18),
         ]
-        self.win_buttons = [
-            Button((W // 2 - 305, H - 106, 195, 50), "Заново (R)", "restart", 19),
-            Button((W // 2 - 97, H - 106, 195, 50), "Новая (N)", "new", 19),
-            Button((W // 2 + 111, H - 106, 195, 50), "Меню (Esc)", "menu", 19),
-        ]
+        self.win_buttons = []
 
         self.grid = None
         self.sparks = []
@@ -143,7 +139,8 @@ class Game:
 
     def _make_hud_buttons(self):
         """Третья кнопка HUD зависит от режима: в кампании это выбор уровней —
-        детерминированный уровень делает кнопку "Новая" клоном "Заново"."""
+        детерминированный уровень делает кнопку "Новая" клоном "Заново".
+        Подписи кнопок победы тоже зависят от привязок — пересобираем."""
         lab, act = (("Уровни", "campaign") if self.campaign_idx is not None
                     else ("Новая", "new"))
         self.hud_buttons = [
@@ -151,6 +148,31 @@ class Game:
             Button((W - 226, 14, 102, 36), "Заново", "restart", 18),
             Button((W - 116, 14, 102, 36), lab, act, 18),
         ]
+        if self.state == "win":
+            self._make_win_buttons()
+
+    def _make_win_buttons(self):
+        """Кнопки экрана победы с текущими клавишами в скобках."""
+        if self.campaign_idx is not None:
+            mid = ("Дальше" + self._bind_suffix("new")
+                   if self.camp_next is not None
+                   else "Ещё раз" + self._bind_suffix("new"))
+            self.win_buttons = [
+                Button((W // 2 - 305, H - 106, 195, 50),
+                       self._labeled("Заново", "restart"), "restart", 19),
+                Button((W // 2 - 97, H - 106, 195, 50), mid, "new", 19),
+                Button((W // 2 + 111, H - 106, 195, 50),
+                       "Уровни (Esc)", "campaign", 19),
+            ]
+        else:
+            self.win_buttons = [
+                Button((W // 2 - 305, H - 106, 195, 50),
+                       self._labeled("Заново", "restart"), "restart", 19),
+                Button((W // 2 - 97, H - 106, 195, 50),
+                       self._labeled("Новая", "new"), "new", 19),
+                Button((W // 2 + 111, H - 106, 195, 50),
+                       "Меню (Esc)", "menu", 19),
+            ]
 
     def _begin_level(self, n):
         """Общий сброс состояния перед началом партии (grid уже готов)."""
@@ -228,23 +250,51 @@ class Game:
 
     # --------------------------------------------------- служебные методы
     def _sound_label(self):
-        """Метка чипа звука: честная, даже если numpy не установлен."""
+        """Метка чипа звука: честная, даже если numpy не установлен.
+        Клавиша в подписи — текущая из настроек управления."""
         if not self.snd.ok:
             return "Звук: нет numpy"
-        return "Звук: {} · M".format("вкл" if self.snd.enabled else "выкл")
+        return "Звук: {}{}".format("вкл" if self.snd.enabled else "выкл",
+                                   self._bind_suffix("sound"))
+
+    def _bind_name(self, act, default=""):
+        """Имя клавиши действия для подписей интерфейса; пусто, если
+        действие отвязано (тогда подпись без клавиши)."""
+        b = self.keybinds.get(act) or {}
+        code = b.get("key", 0)
+        if not code:
+            return default
+        return key_name(code, b.get("uni") or "")
+
+    def _bind_suffix(self, act, sep="·"):
+        n = self._bind_name(act)
+        return " {} {}".format(sep, n) if n else ""
+
+    def _labeled(self, base, act):
+        """Подпись кнопки с клавишей в скобках ("Заново (R)"); для
+        отвязанного действия — просто "Заново"."""
+        n = self._bind_name(act)
+        return "{} ({})".format(base, n) if n else base
 
     def _make_tool_buttons(self):
-        """Ряд кнопок-"чипов" под доской: подсказка, цель, звук, отмена."""
+        """Ряд кнопок-"чипов" под доской: подсказка, цель, звук, отмена.
+        Клавиши в подписях — текущие из настроек управления."""
         y = self.by + self.n * CELL + 30
-        labels = [("Подсказка · H", "hint", False), ("Цель · G", "ghost", False),
+        labels = [("Подсказка" + self._bind_suffix("hint"), "hint", False),
+                  ("Цель" + self._bind_suffix("ghost"), "ghost", False),
                   (self._sound_label(), "sound", not self.snd.ok),
-                  ("Отмена · Z", "undo", False)]
+                  ("Отмена" + self._bind_suffix("undo"), "undo", False)]
         w, gap = 178, 14
         total = w * len(labels) + gap * (len(labels) - 1)
         x0 = (W - total) // 2
         self.tool_buttons = [Button((x0 + i * (w + gap), y, w, 30), lb, act, 17,
                                     disabled=dis)
                              for i, (lb, act, dis) in enumerate(labels)]
+
+    def _refresh_tool_chips(self):
+        """Пересобрать чипы под доской (после смены привязок/звука)."""
+        if self.grid is not None:
+            self._make_tool_buttons()
 
     def _refresh_sound_chip(self):
         for b in self.tool_buttons:
@@ -899,25 +949,11 @@ class Game:
             self.data["campaign"] = self.camp
             self.win_score = max(0, win_points(self.diff, self.win_moves,
                                                campaign=True) - prev_pts)
-            self.win_buttons = [
-                Button((W // 2 - 305, H - 106, 195, 50), "Заново (R)",
-                       "restart", 19),
-                Button((W // 2 - 97, H - 106, 195, 50),
-                       "Дальше (N)" if self.camp_next is not None
-                       else "Ещё раз (N)", "new", 19),
-                Button((W // 2 + 111, H - 106, 195, 50),
-                       "Уровни (Esc)", "campaign", 19),
-            ]
+            self._make_win_buttons()
         else:
             # после кампании кнопки победы могли остаться "кампанскими" —
             # для свободной игры/вызова дня всегда строим свои
-            self.win_buttons = [
-                Button((W // 2 - 305, H - 106, 195, 50), "Заново (R)",
-                       "restart", 19),
-                Button((W // 2 - 97, H - 106, 195, 50), "Новая (N)", "new", 19),
-                Button((W // 2 + 111, H - 106, 195, 50), "Меню (Esc)",
-                       "menu", 19),
-            ]
+            self._make_win_buttons()
             today = _time.strftime("%Y-%m-%d")
             rk = "daily" if self.daily else self.diff
             rec = self.records.get(rk)
@@ -1108,7 +1144,9 @@ class Game:
                 self.data.get("score", 0), st.get("games", 0), st.get("wins", 0)),
             15, W - 40, self.fonts)   # счёт из рук может быть гигантским
         self._ctxt(s, 15, stat_line, SUB, (W // 2, H - 50))
-        self._ctxt(s, 16, "←→ — выбор · Enter — старт · C — продолжить · "
+        cont = self._bind_name("continue")
+        cont_seg = "{} — продолжить · ".format(cont) if cont else ""
+        self._ctxt(s, 16, "←→ — выбор · Enter — старт · " + cont_seg +
                           "Esc — меню · настройка клавиш — в «Управлении»",
                    SUB, (W // 2, H - 26))
 
@@ -1163,6 +1201,7 @@ class Game:
                     if bd["key"] > 0 and (bd["key"], bd.get("uni") or "")
                     != KEYBIND_DEFS.get(act, (None, None))}
                 save_records(self.data)
+                self._refresh_tool_chips()
                 self.snd.click()
                 return
             # запрет дубликатов: клавиша уже занята другим действием
@@ -1178,6 +1217,7 @@ class Game:
                 if (b["key"], b.get("uni") or "")
                 != KEYBIND_DEFS.get(act, (None, None))}
             save_records(self.data)
+            self._refresh_tool_chips()
             self.snd.click()
             return
         n = len(KEYBIND_LABELS)
@@ -1210,6 +1250,7 @@ class Game:
         self.data["keybinds"] = {}
         save_records(self.data)
         self.sett_capture = None
+        self._refresh_tool_chips()
         self.snd.click()
 
     def _draw_settings(self, s):
@@ -1221,7 +1262,7 @@ class Game:
                    SUB, (W // 2, 130))
         self._ctxt(s, 15, "Стрелки — курсор · Shift+стрелка — сдвиг "
                           "шестерёнки · Enter — сдвиг по стрелке "
-                          "(фиксировано)",
+                          "(фиксированы)",
                    SUB, (W // 2, 158))
         # строки привязок
         for i, (act, label) in enumerate(KEYBIND_LABELS):
@@ -1233,8 +1274,10 @@ class Game:
             if i == self.sett_sel and self.sett_capture is None:
                 pygame.draw.rect(s, GOLD_L, rect.inflate(8, 8), 2,
                                  border_radius=16)
-            self._ctxt(s, 20, label, TEXT, (rect.left + 24, rect.centery),
-                       bold=True)
+            # подпись строки — от левого края строки с постоянным отступом,
+            # а не по центру левой зоны (вылезала влево за границы строки)
+            img = self.fonts(20, label, TEXT, True)
+            s.blit(img, img.get_rect(midleft=(rect.left + 24, rect.centery)))
             if self.sett_capture == act:
                 keytxt = "нажми клавишу…"
                 col = GOLD_L
@@ -1321,8 +1364,10 @@ class Game:
         for b in self.camp_buttons:
             b.draw(s, self.mouse, self.fonts)
         self._draw_flash(s)
+        snd = self._bind_name("sound")
+        snd_seg = "{} — звук · ".format(snd) if snd else ""
         self._ctxt(s, 15, "←→↑↓ — выбор · Enter — играть · 1–9, 0 — уровень · "
-                          "M — звук · Esc — меню", SUB, (W // 2, 822))
+                          + snd_seg + "Esc — меню", SUB, (W // 2, 822))
 
     def _draw_play(self, s):
         now = _time.time()
@@ -1483,7 +1528,9 @@ class Game:
             yy = dy - 20 + i * 16 + vib * 0.5
             pygame.draw.line(s, CELL_LN, (bx0 + 10, yy), (bx0 + 54, yy), 3)
         pygame.draw.line(s, STEEL_D, (int(bx0 + 64), int(dy)), (int(dx + 6), int(dy)), 10)
-        self._ctxt(s, 18, "МОТОР", SUB, (bx0 + 32, dy + 50))
+        # подпись — в зазоре под доской (центр зазора: dy + 69), иначе
+        # наезжает на нижнюю рамку доски
+        self._ctxt(s, 16, "МОТОР", SUB, (bx0 + 32, dy + 69))
 
     def _draw_smoke(self, s):
         c1, c2 = (112, 120, 132), (44, 50, 60)
@@ -1696,9 +1743,14 @@ class Game:
         for i in range(3):
             col = GOLD_L if i < self.win_stars else (74, 82, 96)
             draw_star(s, (W // 2 - 46 + i * 46, H - 176), 15, col)
-        stats = "Ходов: {}   ·   Время: {}   ·   +{} {}".format(
-            self.win_moves, fmt_time(self.win_time), self.win_score,
-            plural_points(self.win_score))
+        # нулевой бонус (перепройденный уровень кампании) не показываем
+        if self.win_score > 0:
+            stats = "Ходов: {}   ·   Время: {}   ·   +{} {}".format(
+                self.win_moves, fmt_time(self.win_time), self.win_score,
+                plural_points(self.win_score))
+        else:
+            stats = "Ходов: {}   ·   Время: {}".format(
+                self.win_moves, fmt_time(self.win_time))
         self._ctxt(s, 20, stats, TEXT, (W // 2, H - 148))
         par_hint = ""
         if self.win_stars < 3:
