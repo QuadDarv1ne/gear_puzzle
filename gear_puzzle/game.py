@@ -82,6 +82,7 @@ class Game:
         self.fw_angle = 0.0
         self.history = []
         self.hint = None
+        self.kb_cursor = None         # курсор клавиатуры на доске (r, c)
         self.tool_buttons = []
         self.chain_len = 0
         self.chain_goal = 1
@@ -151,6 +152,7 @@ class Game:
         self.chain = None
         self.history = []
         self.hint = None
+        self.kb_cursor = None         # курсор клавиатуры — на первую шестерёнку
         self._update_chain()
         self.moves = 0
         self.t0 = _time.time()
@@ -166,6 +168,7 @@ class Game:
         self.fw_angle = 0.0
         self.snd.stop_whirr()
         self._setup_board(n)
+        self.kb_cursor = self._first_gear_cell()
 
     def new_level(self, diff, same=False, daily=None):
         daily = _valid_daily(daily)   # мусорная дата — играем обычный уровень
@@ -454,6 +457,7 @@ class Game:
         self.fw_angle = 0.0
         self.snd.stop_whirr()
         self._setup_board(n)
+        self.kb_cursor = self._first_gear_cell()
         self._update_chain()
         if is_connected(self.grid, n):
             # партия была сохранена уже с замкнутой цепью (Esc во время
@@ -492,6 +496,7 @@ class Game:
                 cell = self._cell_at(e.pos)
                 if not cell:
                     return
+                self.kb_cursor = cell            # мышь и клавиатура — один курсор
                 v = self.grid.get(cell)
                 if v == "gear":
                     pairs = find_slide(self.grid, self.n, cell)
@@ -597,6 +602,24 @@ class Game:
                     self._action("continue")
                 elif e.key == pygame.K_m or u == "ь":
                     self._action("sound")
+            elif self.state == "play" and e.key in (pygame.K_LEFT,
+                                                    pygame.K_RIGHT,
+                                                    pygame.K_UP,
+                                                    pygame.K_DOWN):
+                dr, dc = 0, 0
+                if e.key == pygame.K_UP:
+                    dr = -1
+                elif e.key == pygame.K_DOWN:
+                    dr = 1
+                elif e.key == pygame.K_LEFT:
+                    dc = -1
+                elif e.key == pygame.K_RIGHT:
+                    dc = 1
+                self._kb_move(dr, dc)
+            elif self.state == "play" and e.key in (pygame.K_RETURN,
+                                                    pygame.K_KP_ENTER,
+                                                    pygame.K_SPACE):
+                self._kb_activate()
             elif self.state == "play" and (e.key == pygame.K_z or u == "я"):
                 self._action("undo")
             elif self.state == "play" and (e.key == pygame.K_h or u == "р"):
@@ -700,6 +723,55 @@ class Game:
         if 0 <= r < self.n and 0 <= c < self.n:
             return (r, c)
         return None
+
+    def _first_gear_cell(self):
+        """Первая золотая шестерёнка (по-row) — стартовая позиция курсора."""
+        if not self.grid:
+            return None
+        for r in range(self.n):
+            for c in range(self.n):
+                if self.grid.get((r, c)) == "gear":
+                    return (r, c)
+        return None
+
+    def _kb_move(self, dr, dc):
+        """Сдвинуть клавиатурный курсор на доске; при отсутствии — на первую
+        золотую шестерёнку. Курсор всегда остаётся в пределах доски."""
+        if self.state != "play" or self.anim:
+            return
+        if self.kb_cursor is None:
+            self.kb_cursor = self._first_gear_cell()
+            if self.kb_cursor is not None:
+                self.snd.click()
+            return
+        r = min(self.n - 1, max(0, self.kb_cursor[0] + dr))
+        c = min(self.n - 1, max(0, self.kb_cursor[1] + dc))
+        if (r, c) != self.kb_cursor:
+            self.kb_cursor = (r, c)
+            self.snd.click()
+
+    def _kb_activate(self):
+        """Enter/пробел на доске: сдвинуть золотую шестерёнку под курсором
+        так же, как это делает клик мышью."""
+        if self.state != "play" or self.anim:
+            return
+        cell = self.kb_cursor if self.kb_cursor is not None \
+            else self._first_gear_cell()
+        if cell is None:
+            self.snd.deny()
+            return
+        self.kb_cursor = cell
+        v = self.grid.get(cell)
+        if v == "gear":
+            pairs = find_slide(self.grid, self.n, cell)
+            if pairs:
+                self._do_slide(pairs)
+            else:
+                self.snd.deny()
+                self._flash_cell(cell)      # шестерёнка не может сдвинуться
+        elif v is not None:
+            self.snd.deny()
+            self._flash_cell(cell)          # закреплена/мотор/выход
 
     def _do_slide(self, pairs):
         self.history.append((dict(self.grid), dict(self.angles), self.moves))
@@ -951,9 +1023,9 @@ class Game:
                 self.data.get("score", 0), st.get("games", 0), st.get("wins", 0)),
             15, W - 40, self.fonts)   # счёт из рук может быть гигантским
         self._ctxt(s, 15, stat_line, SUB, (W // 2, H - 50))
-        self._ctxt(s, 16, "←→ — выбор · Enter — старт · Z / ПКМ — отмена · "
-                          "H — подсказка · G — цель · M — звук · F11 — экран · "
-                          "N — новая · Esc — меню",
+        self._ctxt(s, 16, "←→ — выбор · Enter — старт · в игре: стрелки — курсор, "
+                          "Enter — сдвиг · Z / ПКМ — отмена · H — подсказка · "
+                          "G — цель · M — звук · Esc — меню",
                    SUB, (W // 2, H - 26))
 
     # ----------------------------------------------------- экран кампании
@@ -1044,6 +1116,7 @@ class Game:
             r = max(1, int(sp["r"] * (0.5 + k)))
             pygame.draw.circle(s, sp["col"], (int(sp["x"]), int(sp["y"])), r)
         self._draw_hover(s, ox, oy)
+        self._draw_kb_cursor(s, ox, oy)
         self._draw_hud(s)
         if self.state == "play":
             self._ctxt(s, 18,
@@ -1295,6 +1368,28 @@ class Game:
             pygame.draw.rect(s, GOLD_L, rect, 3, border_radius=10)
         # стрелка от выбранной шестерёнки к пустой клетке
         self._draw_move_arrow(s, ox, oy, cell)
+
+    def _draw_kb_cursor(self, s, ox, oy):
+        """Клавиатурный курсор: уголки по краям клетки (отличается от
+        сплошной рамки наведения мышью, чтобы оба вида ввода были различимы)."""
+        if self.state != "play" or self.kb_cursor is None or self.anim:
+            return
+        r, c = self.kb_cursor
+        if not (0 <= r < self.n and 0 <= c < self.n):
+            return
+        rect = pygame.Rect(int(ox + c * CELL) + 2, int(oy + r * CELL) + 2,
+                           CELL - 4, CELL - 4)
+        L = 16
+        for x, y, dx, dy in ((rect.left, rect.top, 1, 1),
+                             (rect.right, rect.top, -1, 1),
+                             (rect.left, rect.bottom, 1, -1),
+                             (rect.right, rect.bottom, -1, -1)):
+            pygame.draw.line(s, GOLD_L, (x, y), (x + dx * L, y), 3)
+            pygame.draw.line(s, GOLD_L, (x, y), (x, y + dy * L), 3)
+        # если под курсором золотая шестерёнка — показать стрелку возможного
+        # сдвига (как при наведении мышью), чтобы Enter был предсказуем
+        if self.grid.get(self.kb_cursor) == "gear":
+            self._draw_move_arrow(s, ox, oy, self.kb_cursor)
 
     def _draw_flash(self, s):
         if not self.flash:

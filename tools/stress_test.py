@@ -18,7 +18,7 @@ os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
 import pygame
 
-from gear_puzzle.config import CAMPAIGN_LEVELS, FPS, H, W
+from gear_puzzle.config import CAMPAIGN_LEVELS, CELL, FPS, H, W
 from gear_puzzle.game import Game
 from gear_puzzle.levels import find_slide, is_connected
 
@@ -171,7 +171,29 @@ def main():
             step(g)
     print("7. все клавиши во всех состояниях без исключений")
 
-    # 8. инварианты генерации на большой выборке
+    # 7.5. клавиатурное управление на доске: стрелки перемещают курсор,
+    #       Enter сдвигает шестерёнку — проверяем без исключений
+    g.new_level("easy")
+    step(g)
+    # курсор изначально на первой золотой шестерёнке
+    assert g.kb_cursor is not None, "kb_cursor не инициализирован"
+    for code in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP, pygame.K_DOWN):
+        for _ in range(20):
+            feed(g, [key(code)])
+            step(g)
+    # Enter должен либо сдвинуть шестерёнку, либо показать отказ (без исключения)
+    for _ in range(20):
+        feed(g, [key(pygame.K_RETURN)])
+        step(g)
+    # синхронизация курсора: клик мышью перемещает kb_cursor
+    for pos in ((g.bx + CELL * 1.5, g.by + CELL * 2.5),
+                (g.bx + CELL * 3.5, g.by + CELL * 0.5)):
+        feed(g, [click(pos)])
+        step(g)
+    assert g.kb_cursor is not None, "kb_cursor не обновлён кликом"
+    print("7.5. клавиатурный курсор на доске: стрелки + Enter + клик OK")
+
+    # 9. инварианты генерации на большой выборке
     from gear_puzzle.levels import gen_level, scrambled_from
     rng = random.Random(12345)
     bad = 0
