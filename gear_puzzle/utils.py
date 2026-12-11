@@ -54,9 +54,13 @@ def _valid_daily(x):
     """Привести "вызов дня" к валидной дате YYYY-MM-DD или None."""
     if not isinstance(x, str):
         return None
+    if len(x) != 10 or x[4] != "-" or x[7] != "-":
+        return None
     try:
-        _time.strptime(x, "%Y-%m-%d")
-    except ValueError:
+        parsed = _time.strptime(x, "%Y-%m-%d")
+        if _time.strftime("%Y-%m-%d", parsed) != x:
+            return None
+    except (OverflowError, ValueError):
         return None
     return x
 
@@ -103,6 +107,8 @@ def _norm_campaign(c):
     """Привести прогресс кампании к актуальному числу уровней."""
     def _int(x, default=None):
         try:
+            if isinstance(x, bool):
+                return default
             return int(x)
         except (TypeError, ValueError):
             return default
@@ -123,6 +129,8 @@ def _norm_keybinds(kb):
     if not isinstance(kb, dict):
         return {}
     out = {}
+    used_codes = set()
+    used_unis = set()
     for act, def_pair in KEYBIND_DEFS.items():
         v = kb.get(act)
         if isinstance(v, dict):
@@ -140,7 +148,14 @@ def _norm_keybinds(kb):
             # отвязано пользователем (Del в настройках) — не возвращать дефолт
             out[act] = {"key": 0, "uni": ""}
             continue
-        out[act] = {"key": kcode, "uni": kuni if isinstance(kuni, str) else ""}
+        uni = kuni if isinstance(kuni, str) else ""
+        uni_low = uni.lower()
+        if kcode in used_codes or (uni_low and uni_low in used_unis):
+            continue
+        used_codes.add(kcode)
+        if uni_low:
+            used_unis.add(uni_low)
+        out[act] = {"key": kcode, "uni": uni}
     return out
 
 
@@ -291,6 +306,7 @@ def _grid_blob_ok(blob, n):
     """Словарь "r,c" -> значение: n×n клеток в допустимых координатах."""
     if not isinstance(blob, dict) or len(blob) != n * n:
         return False
+    coords = set()
     for k, v in blob.items():
         parts = str(k).split(",")
         if len(parts) != 2:
@@ -301,7 +317,8 @@ def _grid_blob_ok(blob, n):
             return False
         if not (0 <= r < n and 0 <= c < n):
             return False
-    return True
+        coords.add((r, c))
+    return len(coords) == n * n
 
 
 def save_continuable(sv):
@@ -318,14 +335,33 @@ def save_continuable(sv):
         if key == "angles":
             for v in blob.values():
                 try:
-                    float(v)
-                except (TypeError, ValueError):
+                    angle = float(v)
+                except (TypeError, ValueError, OverflowError):
+                    return False
+                if not math.isfinite(angle):
                     return False
     for blob in (sv["grid"], sv["solved"]):
         vals = set(blob.values())
-        if "driver" not in vals or "target" not in vals:
+        if sum(v == "driver" for v in blob.values()) != 1 \
+                or sum(v == "target" for v in blob.values()) != 1:
             return False
         if not all(v in _GRID_VALS for v in vals):
+            return False
+    if sv.get("daily") is not None and _valid_daily(sv["daily"]) is None:
+        return False
+    if sv.get("diff") not in (None, "easy", "normal", "hard"):
+        return False
+    for key in ("moves", "elapsed"):
+        value = sv.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            return False
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(number) or number < 0:
             return False
     camp = sv.get("campaign")
     if camp is not None:

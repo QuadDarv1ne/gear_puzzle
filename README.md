@@ -209,4 +209,9 @@ python tools/stress_test.py
 если рекорды дороги.
 
 Тот же тест запускается в CI (GitHub Actions, workflow `stress-test`) при
-push и pull request в `main`.
+push и pull request в `main`. Перед стресс-тестом CI дополнительно проверяет
+валидацию дат, привязок клавиш и повреждённых автосохранений:
+
+```bash
+python -m unittest tools/test_utils.py
+```

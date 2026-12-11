@@ -20,7 +20,9 @@ jobs:
         run: pip install pygame-ce numpy
 
       - name: Run stress test
-        run: python tools/stress_test.py
+        run: |
+          python -m unittest tools/test_utils.py
+          python tools/stress_test.py
         env:
           SDL_VIDEODRIVER: dummy
           SDL_AUDIODRIVER: dummy
