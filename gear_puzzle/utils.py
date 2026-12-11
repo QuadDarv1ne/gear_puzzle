@@ -168,6 +168,7 @@ def load_records():
             data["keybinds"] = _norm_keybinds(data.get("keybinds"))
             if data.get("save") is not None and not save_continuable(data["save"]):
                 data.pop("save", None)
+                save_records(data)   # убрать битый save из файла на диске
             return data
     except Exception:
         pass
@@ -286,6 +287,23 @@ def neighbors4(p):
 _GRID_VALS = frozenset((None, "gear", "fixed", "driver", "target"))
 
 
+def _grid_blob_ok(blob, n):
+    """Словарь "r,c" -> значение: n×n клеток в допустимых координатах."""
+    if not isinstance(blob, dict) or len(blob) != n * n:
+        return False
+    for k, v in blob.items():
+        parts = str(k).split(",")
+        if len(parts) != 2:
+            return False
+        try:
+            r, c = int(parts[0]), int(parts[1])
+        except (TypeError, ValueError):
+            return False
+        if not (0 <= r < n and 0 <= c < n):
+            return False
+    return True
+
+
 def save_continuable(sv):
     """Достаточно ли данных в автосохранении для кнопки «Продолжить»."""
     if not isinstance(sv, dict):
@@ -295,8 +313,14 @@ def save_continuable(sv):
         return False
     for key in ("grid", "solved", "angles"):
         blob = sv.get(key)
-        if not isinstance(blob, dict) or len(blob) != n * n:
+        if not _grid_blob_ok(blob, n):
             return False
+        if key == "angles":
+            for v in blob.values():
+                try:
+                    float(v)
+                except (TypeError, ValueError):
+                    return False
     for blob in (sv["grid"], sv["solved"]):
         vals = set(blob.values())
         if "driver" not in vals or "target" not in vals:

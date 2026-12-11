@@ -166,19 +166,21 @@ python -m gear_puzzle
 ## Структура проекта
 
 ```
-gear_puzzle/
-├── main.py                  # точка входа: игровой цикл (python main.py)
-├── requirements.txt         # pygame (+ numpy для синтезированных эффектов)
+репозиторий/
+├── main.py                  # обёртка: python main.py → gear_puzzle.main
+├── requirements.txt         # pygame-ce/pygame + опционально numpy
 ├── tools/
 │   └── stress_test.py       # стресс-тест: python tools/stress_test.py
 ├── gear_puzzle/             # пакет игры
 │   ├── __init__.py
 │   ├── __main__.py          # запуск: python -m gear_puzzle
+│   ├── main.py              # игровой цикл
 │   ├── config.py            # константы, настройки, палитра
 │   ├── utils.py             # вспомогательные функции, файл рекордов
 │   ├── levels.py            # генерация уровней, цепи, сдвиги, решатель
 │   ├── graphics.py          # шестерёнки, фон, шрифты, кнопки
 │   ├── sounds.py            # звук: синтез эффектов (numpy) + MP3-музыка
+│   ├── music/               # MP3-треки menu / settings / play
 │   └── game.py              # класс Game: состояние, события, отрисовка
 └── img/                     # скриншоты
     ├── preview_menu.png
@@ -201,7 +203,10 @@ gear_puzzle/
 python tools/stress_test.py
 ```
 
-Игра должна пройти все 9 секций без исключений, а автоигра — собрать все
+Игра должна пройти все проверки без исключений, а автоигра — собрать все
 12 машин кампании. Тест работает с «dummy»-драйверами SDL, окно не открывается.
 Внимание: тест перезаписывает `gear_puzzle_records.json` — сделайте копию,
 если рекорды дороги.
+
+Тот же тест запускается в CI (GitHub Actions, workflow `stress-test`) при
+push и pull request в `main`.

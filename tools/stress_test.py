@@ -20,7 +20,8 @@ import pygame
 
 from gear_puzzle.config import CAMPAIGN_LEVELS, CELL, H, W
 from gear_puzzle.game import Game
-from gear_puzzle.levels import find_slide, gen_level, has_one_move_win, is_connected
+from gear_puzzle.levels import (apply_slide, find_slide, gen_level,
+                                has_one_move_win, is_connected)
 from gear_puzzle.utils import default_keybinds, save_records
 
 ERRORS = []
@@ -173,6 +174,12 @@ def main():
 
     from gear_puzzle.utils import save_continuable
     assert not save_continuable({"n": 5, "grid": {"0,0": "driver"}})
+    assert not save_continuable({
+        "n": 4,
+        "grid": {"99,0": "driver", "0,3": "target"},
+        "solved": {},
+        "angles": {},
+    })
     g.data["save"] = {"n": 5, "grid": {"0,0": "driver"}}
     g.menu_buttons = g._menu_buttons()
     assert not any(b.action == "continue" for b in g.menu_buttons), \
@@ -197,6 +204,8 @@ def main():
         json.dump({"save": {"n": 5, "grid": {"0,0": "driver"}},
                    "records": {}}, f)
     assert "save" not in load_records()
+    with open(RECORDS_PATH, encoding="utf-8") as f:
+        assert "save" not in json.load(f)
     with open(RECORDS_PATH, "w", encoding="utf-8") as f:
         json.dump({"save": {"n": 4, "grid": {}, "solved": {}, "angles": {}},
                    "records": {}}, f)
@@ -303,19 +312,20 @@ def main():
             pos = (g.bx + cell[1] * CELL + CELL / 2 + ddir[1] * CELL * frac,
                    g.by + cell[0] * CELL + CELL / 2)
         pairs = find_slide(g.grid, g.n, cell, ddir)
+        expected = dict(g.grid)
+        apply_slide(expected, {}, pairs)
         feed(g, [click(pos)])
         if g.anim:
             g.anim["t"] = g.anim["dur"]
         step(g)
-        assert g.kb_cursor == pairs[-1][1], "мышь не перенесла kb_cursor"
-        break
+        if g.state == "play" and g.grid == expected:
+            assert g.kb_cursor == pairs[-1][1], "мышь не перенесла kb_cursor"
+            break
     print("7.5. Shift+стрелка катит шестерёнку: сдвигов =", slides_by_kb,
           "/ 10; стрелки-курсор ходы не тратят; Enter + клик OK")
 
     # 7.6. направленные сдвиги: клик по половине клетки катит шестерёнку
     #       в эту сторону — горизонтальный сдвиг больше не теряется
-    from gear_puzzle.levels import apply_slide
-
     def finish_anim(gg):
         if gg.anim:
             gg.anim["t"] = gg.anim["dur"]

@@ -344,13 +344,17 @@ class Game:
         if not self.snd.ok and not self.snd.music_ok:
             self.snd.deny()
             return
+        old = self.snd.music_vol
         if mute:
             vol = 0.0
         elif delta is not None:
-            vol = self.snd.music_vol + delta
+            vol = old + delta
         else:
-            vol = self.snd.music_vol
+            vol = old
         self.snd.set_music_volume(vol)
+        if abs(self.snd.music_vol - old) < 1e-6:
+            self.snd.deny()
+            return
         if self.snd.music_vol > 0 and self.snd.enabled:
             # после заглушения/выключения звука — тема по текущему экрану
             self.snd.start_music(self._music_track())
