@@ -73,7 +73,35 @@ def autoplay(g, limit=400):
     return g.state == "win"
 
 
+def _check_mp3_without_numpy():
+    """MP3-треки должны работать без numpy: микшер поднимается при старте."""
+    import gear_puzzle.sounds as snd_mod
+    if not snd_mod.Sounds._find_tracks():
+        return
+    old = snd_mod.np
+    snd_mod.np = None
+    try:
+        if pygame.mixer.get_init():
+            pygame.mixer.quit()
+        s = snd_mod.Sounds()
+        if not (s.music_ok and pygame.mixer.get_init() and not s.ok):
+            ERRORS.append(("mp3 без numpy",
+                             "music_ok={}, init={}, ok={}".format(
+                                 s.music_ok, pygame.mixer.get_init(), s.ok)))
+    finally:
+        snd_mod.np = old
+        if pygame.mixer.get_init():
+            pygame.mixer.quit()
+
+
 def main():
+    _check_mp3_without_numpy()
+    if not any(e[0] == "mp3 без numpy" for e in ERRORS):
+        print("0. MP3 без numpy: микшер поднимается, синтез выключен OK")
+    from gear_puzzle.main import main as entry_main
+    import gear_puzzle.__main__  # noqa: F401 — точка входа -m gear_puzzle
+    assert callable(entry_main)
+    print("0.5. python -m gear_puzzle: модуль main импортируется OK")
     g = Game()
 
     # 1. меню: клавиатура + клики + ресайзы (в т.ч. вырожденные)
@@ -142,6 +170,14 @@ def main():
         step(g)
     print("5. битые сохранения обработаны, state =", g.state)
 
+    from gear_puzzle.utils import save_continuable
+    assert not save_continuable({"n": 5, "grid": {"0,0": "driver"}})
+    g.data["save"] = {"n": 5, "grid": {"0,0": "driver"}}
+    g.menu_buttons = g._menu_buttons()
+    assert not any(b.action == "continue" for b in g.menu_buttons), \
+        "обрезанное сохранение не должно давать «Продолжить»"
+    print("5.5. «Продолжить» только для полного автосохранения OK")
+
     # 6. рекорды из мусора
     with open(RECORDS_PATH, "w", encoding="utf-8") as f:
         json.dump({"records": {"easy": {"moves": "x"}}, "score": [1],
@@ -149,6 +185,13 @@ def main():
     from gear_puzzle.utils import load_records
     d = load_records()
     assert d["score"] == 0 and isinstance(d["campaign"], dict)
+    assert d["music_vol"] == 0.5
+    with open(RECORDS_PATH, "w", encoding="utf-8") as f:
+        json.dump({"music_vol": "loud", "records": {}}, f)
+    assert load_records()["music_vol"] == 0.5
+    with open(RECORDS_PATH, "w", encoding="utf-8") as f:
+        json.dump({"music_vol": 9, "records": {}}, f)
+    assert load_records()["music_vol"] == 1.0
     print("6. мусорный файл рекордов нормализован")
 
     # 7. все клавиши во всех состояниях
@@ -230,6 +273,30 @@ def main():
         feed(g, [click(pos)])
         step(g)
     assert g.kb_cursor is not None, "kb_cursor не обновлён кликом"
+    # клик со сдвигом шестерёнки — kb_cursor следует за ней (как Enter)
+    g.new_level("easy")
+    step(g)
+    before = g.kb_cursor
+    for ddir in ((0, -1), (1, 0), (0, 1), (0, -1)):
+        cell = before
+        if g.grid.get(cell) != "gear":
+            break
+        if not find_slide(g.grid, g.n, cell, ddir):
+            continue
+        frac = {-1: -0.25, 1: 0.25}[ddir[0] or ddir[1]]
+        if ddir[0]:
+            pos = (g.bx + cell[1] * CELL + CELL / 2,
+                   g.by + cell[0] * CELL + CELL / 2 + ddir[0] * CELL * frac)
+        else:
+            pos = (g.bx + cell[1] * CELL + CELL / 2 + ddir[1] * CELL * frac,
+                   g.by + cell[0] * CELL + CELL / 2)
+        pairs = find_slide(g.grid, g.n, cell, ddir)
+        feed(g, [click(pos)])
+        if g.anim:
+            g.anim["t"] = g.anim["dur"]
+        step(g)
+        assert g.kb_cursor == pairs[-1][1], "мышь не перенесла kb_cursor"
+        break
     print("7.5. Shift+стрелка катит шестерёнку: сдвигов =", slides_by_kb,
           "/ 10; стрелки-курсор ходы не тратят; Enter + клик OK")
 
@@ -421,6 +488,13 @@ def main():
     g.new_level("easy")
     step(g)
     assert g.snd.track == "play"
+    # тот же MP3-трек, но поток остановлен — start_music обязан возобновить
+    # (step не вызываем: update() сам поднимает музыку снова)
+    pygame.mixer.music.stop()
+    assert not pygame.mixer.music.get_busy()
+    g.snd.start_music("play")
+    assert g.snd.track == "play" and pygame.mixer.music.get_busy(), \
+        "музыка не возобновилась после stop при том же треке"
     print("8.5. музыка: -/+/0, индикатор, сохранение, возобновление, темы OK")
 
     # 9. инварианты генерации на большой выборке
@@ -435,6 +509,11 @@ def main():
         if is_connected(sc, n):
             bad += 1
     print("9. генерация: 60 уровней, замкнутых стартов =", bad)
+    assert not is_connected({}, 4)
+    empty_drv = {(r, c): None for r in range(4) for c in range(4)}
+    empty_drv[(3, 0)] = "driver"
+    assert not is_connected(empty_drv, 4)
+    print("9.5. is_connected без мотора/выхода не падает OK")
 
     print("\n=== ОШИБОК:", len(ERRORS), "===")
     for name, tb in ERRORS[:6]:

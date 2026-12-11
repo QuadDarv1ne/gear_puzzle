@@ -23,7 +23,7 @@ from .sounds import Sounds
 from .utils import (_int_or, _pack_cells, _unpack_cells, _valid_daily,
                     calc_stars, default_keybinds, ease_out, fmt_time,
                     key_name, load_records, plural_moves, plural_points,
-                    pol, save_records, win_points)
+                    pol, save_continuable, save_records, win_points)
 
 
 class Game:
@@ -46,8 +46,7 @@ class Game:
         self.snd.enabled = bool(self.data.get("sound", True)) and \
             (self.snd.ok or self.snd.music_ok)
         # громкость фоновой музыки: сохранённая или 50%
-        self.snd.music_vol = max(0.0, min(1.0,
-                                          float(self.data.get("music_vol", 0.5))))
+        self.snd.music_vol = self.data.get("music_vol", 0.5)
         self.music_hud_t = 0.0        # сколько ещё показывать индикатор громкости
         self.show_ghost = bool(self.data.get("ghost", True))
         self.camp = self.data["campaign"]     # звёзды/рекорды/открытые уровни
@@ -260,7 +259,7 @@ class Game:
         """Метка чипа звука: честная, даже если numpy не установлен.
         Клавиша в подписи — текущая из настроек управления."""
         if not self.snd.ok and not self.snd.music_ok:
-            return "Звук: нет numpy"
+            return "Звук: недоступен"
         return "Звук: {}{}".format("вкл" if self.snd.enabled else "выкл",
                                    self._bind_suffix("sound"))
 
@@ -375,6 +374,7 @@ class Game:
         self.grid, self.angles, self.moves = self.history.pop()
         self._pending_win = False
         self.hint = None
+        self._sync_kb_cursor()
         self._update_chain()
         self._save_state()               # отмена — тоже изменение партии
         self.snd.click()
@@ -487,17 +487,15 @@ class Game:
         # и ломают): кнопку "Продолжить" строим только для данных, которые
         # реально можно продолжить — иначе TypeError/AttributeError на старте
         # или мёртвая кнопка, которая ничего не делает
-        if isinstance(sv, dict):
-            n = sv.get("n")
-            if isinstance(n, int) and not isinstance(n, bool) and n in (4, 5, 6):
-                ci = sv.get("campaign")
-                if isinstance(ci, int) and not isinstance(ci, bool) \
-                        and 0 <= ci < len(CAMPAIGN_LEVELS):
-                    lab = "Продолжить · кампания {}".format(ci + 1)
-                else:
-                    mv = min(999999, _int_or(sv.get("moves", 0)))
-                    lab = "Продолжить · {}×{} · {} ход.".format(n, n, mv)
-                btns.append(Button((W - 324, 22, 300, 52), lab, "continue", 18))
+        if save_continuable(sv):
+            n = sv["n"]
+            ci = sv.get("campaign")
+            if isinstance(ci, int) and not isinstance(ci, bool):
+                lab = "Продолжить · кампания {}".format(ci + 1)
+            else:
+                mv = min(999999, _int_or(sv.get("moves", 0)))
+                lab = "Продолжить · {}×{} · {} ход.".format(n, n, mv)
+            btns.append(Button((W - 324, 22, 300, 52), lab, "continue", 18))
         return btns
 
     def _save_state(self):
@@ -514,6 +512,13 @@ class Game:
 
     def _load_save(self):
         sv = self.data.get("save")
+        if not save_continuable(sv):
+            if sv is not None:
+                self.data["save"] = None
+                save_records(self.data)
+                self.menu_buttons = self._menu_buttons()
+                self.snd.deny()
+            return
         try:
             n = int(sv["n"])
             grid = _unpack_cells(sv["grid"])
@@ -633,12 +638,15 @@ class Game:
                     # направление подсказывает сама точка клика: верх/низ/
                     # лево/право от центра клетки — куда катить шестерёнку
                     direction = self._click_direction(e.pos, cell)
+                    if direction is not None:
+                        self.kb_dir = direction
                     pairs = find_slide(self.grid, self.n, cell, direction)
                     if not pairs:
                         # в эту сторону хода нет — пробуем ближайшую пустоту,
                         # чтобы клик по центру клетки работал как раньше
                         pairs = find_slide(self.grid, self.n, cell)
                     if pairs:
+                        self.kb_cursor = pairs[-1][1]   # как Shift+стрелка / Enter
                         self._do_slide(pairs)
                     else:
                         self.snd.deny()
@@ -768,7 +776,7 @@ class Game:
                     self._action(self.menu_buttons[self.menu_sel].action)
                 else:
                     act = self._bound_action(e)
-                    if act == "continue" and self.data.get("save"):
+                    if act == "continue" and save_continuable(self.data.get("save")):
                         self._action("continue")
                     elif act == "sound":
                         self._action("sound")
@@ -914,6 +922,15 @@ class Game:
                 if self.grid.get((r, c)) == "gear":
                     return (r, c)
         return None
+
+    def _sync_kb_cursor(self):
+        """Клавиатурный курсор остаётся в пределах доски после undo/load."""
+        if self.kb_cursor is None:
+            self.kb_cursor = self._first_gear_cell()
+            return
+        r, c = self.kb_cursor
+        if not (0 <= r < self.n and 0 <= c < self.n):
+            self.kb_cursor = self._first_gear_cell()
 
     def _kb_move(self, dr, dc, shift=False):
         """Стрелки на доске: без Shift — перемещение клавиатурного курсора
@@ -1291,11 +1308,18 @@ class Game:
                 self.snd.deny()
                 return
             # запрет дубликатов: клавиша уже занята другим действием
+            u = (getattr(e, "unicode", "") or "")
+            u_low = u.lower()
             for act, b in self.keybinds.items():
-                if act != self.sett_capture and b["key"] == e.key:
+                if act == self.sett_capture:
+                    continue
+                if b["key"] and b["key"] == e.key:
                     self.snd.deny()
                     return
-            u = (getattr(e, "unicode", "") or "")
+                ouni = (b.get("uni") or "").lower()
+                if u_low and ouni and ouni == u_low:
+                    self.snd.deny()
+                    return
             self.keybinds[self.sett_capture] = {"key": e.key, "uni": u}
             self.sett_capture = None
             # дефолтный код не хранится: uni зависит от раскладки захвата,
@@ -1342,7 +1366,6 @@ class Game:
         self.snd.click()
 
     def _draw_settings(self, s):
-        s.blit(self.bg, (0, 0))
         self._ctxt(s, 40, "УПРАВЛЕНИЕ", GOLD_L, (W // 2, 84), bold=True,
                    shadow=True)
         self._ctxt(s, 17, "Нажми Enter на действии (или кликни по строке), "

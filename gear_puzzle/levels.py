@@ -23,8 +23,14 @@ def bfs_chain(grid, n, start):
 
 def is_connected(grid, n):
     """Замкнута ли цепь от мотора до выхода."""
-    start = next(p for p, v in grid.items() if v == "driver")
-    tgt = next(p for p, v in grid.items() if v == "target")
+    start = tgt = None
+    for p, v in grid.items():
+        if v == "driver":
+            start = p
+        elif v == "target":
+            tgt = p
+    if start is None or tgt is None:
+        return False
     return tgt in bfs_chain(grid, n, start)
 
 

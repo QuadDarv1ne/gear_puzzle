@@ -29,11 +29,13 @@ class Sounds:
         self.track = None         # имя текущего трека ("menu"/"settings"/"play")
         # музыка доступна, если есть треки (numpy не нужен) или numpy для лупа
         self.music_ok = bool(self.tracks) or np is not None
+        if not self.music_ok:
+            return
         try:
-            if np is None:
-                return
             if not pygame.mixer.get_init():
                 pygame.mixer.init(22050, -16, 2, 512)
+            if np is None:
+                return          # MP3 через mixer.music, синтез эффектов недоступен
             # каналы 0 и 1 закреплены: 0 — гул механизма, 1 — фоновая музыка;
             # одноразовые звуки (клики, фанфары) их не займут
             pygame.mixer.set_reserved(2)
@@ -46,6 +48,8 @@ class Sounds:
             self.ok = True
         except Exception:
             self.ok = False
+            if not self.tracks:
+                self.music_ok = False
 
     @staticmethod
     def _find_tracks():
@@ -213,20 +217,31 @@ class Sounds:
 
         track — желаемая тема: "menu" (меню/кампания), "settings" (настройки)
         или "play" (игра). Смена темы перезапускает музыку с нового трека;
-        та же тема — ничего не делает (музыка продолжается).
+        та же тема не перезапускается, пока она реально играет (если поток
+        оборвался — update()/громкость поднимут снова).
         """
         if not (self.music_ok and self.enabled):
             return
-        track = track if track in self.tracks else None
-        if track and track == self.track:
-            return                   # уже играет нужный трек
-        if self.music_ch and self.music_ch.get_busy():
-            self.music_ch.stop()     # смена трека: гасим синтез-луп
-        self.track = track
-        if track:
-            pygame.mixer.music.load(self.tracks[track])
+        want = track if track in self.tracks else None
+        if want:
+            if want == self.track and pygame.mixer.music.get_busy():
+                return
+            if self.music_ch and self.music_ch.get_busy():
+                self.music_ch.stop()
+                self.music_ch = None
+            if self.track:
+                pygame.mixer.music.stop()
+            self.track = want
+            pygame.mixer.music.load(self.tracks[want])
             pygame.mixer.music.set_volume(self.music_vol)
             pygame.mixer.music.play(loops=-1)
+            return
+        if self.track is None and self.music_ch and self.music_ch.get_busy():
+            return
+        if self.track:
+            pygame.mixer.music.stop()
+            self.track = None
+        if not self.ok:
             return
         self.music_ch = pygame.mixer.Channel(1)
         self.music_ch.play(self.s_music, loops=-1)

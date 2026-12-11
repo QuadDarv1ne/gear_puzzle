@@ -68,6 +68,17 @@ def _int_or(x, default=0):
         return default
 
 
+def _float01(x, default=0.5):
+    """Громкость и др. доли 0..1 из файла настроек."""
+    try:
+        v = float(x)
+        if v != v:                  # NaN
+            return default
+        return max(0.0, min(1.0, v))
+    except (TypeError, ValueError):
+        return default
+
+
 def _norm_records(recs):
     """Выбросить битые записи рекордов: без ходов/времени или с мусором."""
     if not isinstance(recs, dict):
@@ -144,6 +155,7 @@ def load_records():
             if data.get("last_diff") not in DIFFS:
                 data["last_diff"] = "normal"
             data["score"] = _int_or(data.get("score", 0))
+            data["music_vol"] = _float01(data.get("music_vol", 0.5))
             st = data.get("stats")
             if not isinstance(st, dict):
                 st = {}
@@ -157,6 +169,7 @@ def load_records():
     except Exception:
         pass
     return {"records": {}, "sound": True, "ghost": True, "score": 0,
+            "music_vol": 0.5,
             "stats": {"games": 0, "wins": 0}, "last_diff": "normal",
             "keybinds": {},
             "campaign": _norm_campaign({})}
@@ -249,13 +262,41 @@ def _pack_cells(d):
 
 
 def _unpack_cells(d):
+    if not isinstance(d, dict):
+        raise ValueError("битая сетка в сохранении")
     out = {}
-    for k, v in (d or {}).items():
-        r, c = k.split(",")
-        out[(int(r), int(c))] = v
+    for k, v in d.items():
+        parts = str(k).split(",")
+        if len(parts) != 2:
+            raise ValueError("битый ключ клетки: {!r}".format(k))
+        out[(int(parts[0]), int(parts[1]))] = v
     return out
 
 
 def neighbors4(p):
     r, c = p
     return ((r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1))
+
+
+def save_continuable(sv):
+    """Достаточно ли данных в автосохранении для кнопки «Продолжить»."""
+    if not isinstance(sv, dict):
+        return False
+    n = sv.get("n")
+    if not isinstance(n, int) or isinstance(n, bool) or n not in (4, 5, 6):
+        return False
+    for key in ("grid", "solved", "angles"):
+        blob = sv.get(key)
+        if not isinstance(blob, dict) or len(blob) != n * n:
+            return False
+    for blob in (sv["grid"], sv["solved"]):
+        vals = set(blob.values())
+        if "driver" not in vals or "target" not in vals:
+            return False
+    camp = sv.get("campaign")
+    if camp is not None:
+        if not isinstance(camp, int) or isinstance(camp, bool):
+            return False
+        if not 0 <= camp < len(CAMPAIGN_LEVELS):
+            return False
+    return True

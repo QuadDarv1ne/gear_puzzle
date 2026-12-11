@@ -13,3 +13,6 @@ gear_puzzle_records.json
 .vscode/
 Thumbs.db
 .DS_Store
+
+# временные логи отладки
+.tilda_tmp_game_log.txt
