@@ -125,18 +125,22 @@ def scrambled_from(solved, n, moves, rng):
         if has_one_move_win(g, n):
             continue
         return g
-    # запасной вариант: сильнее мешаем, проверяем хотя бы разомкнутость
+    # запасной вариант: сильнее мешаем, проверяем разомкнутость и не «1 ход»
     for _ in range(200):
         g = scramble_grid(solved, n, moves * 3, rng)
-        if not is_connected(g, n):
+        if is_connected(g, n):
+            continue
+        if has_one_move_win(g, n):
+            continue
+        return g
+    # последняя страховка: снова от решённой, с нарастающей силой перемешивания
+    for mult in (5, 8, 12, 20):
+        for _ in range(150):
+            g = scramble_grid(solved, n, moves * mult, rng)
+            if is_connected(g, n) or has_one_move_win(g, n):
+                continue
             return g
-    # последняя страховка: старт с уже собранной цепью выглядит сломанным
-    # (лампа красная, а механизм готов) — мешаем, пока цепь не разомкнётся
-    for _ in range(100):
-        if not is_connected(g, n):
-            break
-        g = scramble_grid(g, n, moves * 3, rng)
-    return g
+    raise RuntimeError("не удалось перемешать уровень без замкнутой цепи")
 
 
 def find_slide(grid, n, pos, direction=None):

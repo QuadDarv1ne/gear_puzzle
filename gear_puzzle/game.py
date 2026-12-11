@@ -209,6 +209,14 @@ class Game:
         self._setup_board(n)
         self.kb_cursor = self._first_gear_cell()
 
+    def _scramble_board(self, solved, n, moves, rng):
+        """Перемешать решённый уровень; при сбое — запасной rng и сильнее мешаем."""
+        try:
+            return scrambled_from(solved, n, moves, rng)
+        except RuntimeError:
+            alt = random.Random(hash((n, moves, tuple(sorted(solved.items())))))
+            return scrambled_from(solved, n, moves * 2, alt)
+
     def new_level(self, diff, same=False, daily=None):
         daily = _valid_daily(daily)   # мусорная дата — играем обычный уровень
         if daily:
@@ -228,7 +236,7 @@ class Game:
         else:
             solved = gen_level(n, d["fixed"], d["spare"], rng)
         self.solved_grid = dict(solved)
-        self.grid = scrambled_from(solved, n, d["moves"], rng)
+        self.grid = self._scramble_board(solved, n, d["moves"], rng)
         self._begin_level(n)
         st = self.data.setdefault("stats", {"games": 0, "wins": 0})
         if not same:
@@ -248,7 +256,7 @@ class Game:
         rng = random.Random("gear-campaign-{}".format(idx))
         solved = gen_level(lv["n"], lv["fixed"], lv["spare"], rng)
         self.solved_grid = dict(solved)
-        self.grid = scrambled_from(solved, lv["n"], lv["moves"], rng)
+        self.grid = self._scramble_board(solved, lv["n"], lv["moves"], rng)
         self._begin_level(lv["n"])
         st = self.data.setdefault("stats", {"games": 0, "wins": 0})
         st["games"] += 1
@@ -307,6 +315,28 @@ class Game:
         for b in self.tool_buttons:
             if b.action == "sound":
                 b.label = self._sound_label()
+
+    @staticmethod
+    def _volume_key(e, kind):
+        """Клавиши −/+ громкости: scancode и символ (русская раскладка).
+
+        Пустой unicode у стрелок и др. служебных клавиш не должен совпадать
+        с проверкой символа ("" in "-–—" в Python истинно).
+        """
+        u = getattr(e, "unicode", "") or ""
+        if not u:
+            if kind == "minus":
+                return e.key in (pygame.K_MINUS, pygame.K_KP_MINUS)
+            if kind == "plus":
+                return e.key in (pygame.K_EQUALS, pygame.K_PLUS,
+                                 pygame.K_KP_PLUS)
+            return False
+        if kind == "minus":
+            return e.key in (pygame.K_MINUS, pygame.K_KP_MINUS) or u in "-–—"
+        if kind == "plus":
+            return e.key in (pygame.K_EQUALS, pygame.K_PLUS,
+                             pygame.K_KP_PLUS) or u in "+="
+        return False
 
     def _music_volume_change(self, delta=None, mute=False):
         """Изменить громкость музыки (−/+ шаг 10%, 0 — заглушить) и
@@ -444,6 +474,7 @@ class Game:
                 full = bool(flags & pygame.FULLSCREEN)
                 pygame.display.set_mode((W, H),
                                         pygame.FULLSCREEN if not full else pygame.RESIZABLE)
+                self._fit()
             except pygame.error:
                 pass  # не ломать игру при любом сбое
 
@@ -595,7 +626,10 @@ class Game:
         мог оставить дефолт, а физическая клавиша та же в обеих раскладках."""
         u = (getattr(e, "unicode", "") or "").lower()
         for act, b in self.keybinds.items():
-            if e.key == b["key"]:
+            code = b.get("key", 0)
+            if not code:
+                continue
+            if e.key == code:
                 return act
             uni = (b.get("uni") or "").lower()
             if uni and u == uni and e.key != pygame.K_ESCAPE:
@@ -697,9 +731,9 @@ class Game:
             elif self.state == "settings" and self.sett_capture is not None:
                 # при захвате клавиши громкость не трогаем: −/+/0 это буквы/цифры
                 self._settings_key(e)
-            elif e.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
+            elif self._volume_key(e, "minus"):
                 self._music_volume_change(delta=-0.1)
-            elif e.key in (pygame.K_EQUALS, pygame.K_PLUS, pygame.K_KP_PLUS):
+            elif self._volume_key(e, "plus"):
                 self._music_volume_change(delta=0.1)
             elif e.key == pygame.K_0 and self.state != "campaign":
                 self._music_volume_change(mute=True)   # 0 — мгновенно тихо

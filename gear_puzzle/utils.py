@@ -3,6 +3,7 @@
 
 import json
 import math
+import os
 import time as _time
 
 import pygame
@@ -165,6 +166,8 @@ def load_records():
                 data["campaign"] = {}    # список/строка в файле — не прогресс
             _norm_campaign(data["campaign"])
             data["keybinds"] = _norm_keybinds(data.get("keybinds"))
+            if data.get("save") is not None and not save_continuable(data["save"]):
+                data.pop("save", None)
             return data
     except Exception:
         pass
@@ -222,8 +225,10 @@ def key_name(code, uni=""):
 
 def save_records(data):
     try:
-        with open(RECORDS_PATH, "w", encoding="utf-8") as f:
+        tmp = RECORDS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, RECORDS_PATH)
     except Exception:
         pass
 
@@ -278,6 +283,9 @@ def neighbors4(p):
     return ((r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1))
 
 
+_GRID_VALS = frozenset((None, "gear", "fixed", "driver", "target"))
+
+
 def save_continuable(sv):
     """Достаточно ли данных в автосохранении для кнопки «Продолжить»."""
     if not isinstance(sv, dict):
@@ -292,6 +300,8 @@ def save_continuable(sv):
     for blob in (sv["grid"], sv["solved"]):
         vals = set(blob.values())
         if "driver" not in vals or "target" not in vals:
+            return False
+        if not all(v in _GRID_VALS for v in vals):
             return False
     camp = sv.get("campaign")
     if camp is not None:

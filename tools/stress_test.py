@@ -20,7 +20,7 @@ import pygame
 
 from gear_puzzle.config import CAMPAIGN_LEVELS, CELL, H, W
 from gear_puzzle.game import Game
-from gear_puzzle.levels import find_slide, is_connected
+from gear_puzzle.levels import find_slide, gen_level, has_one_move_win, is_connected
 from gear_puzzle.utils import default_keybinds, save_records
 
 ERRORS = []
@@ -99,7 +99,8 @@ def main():
     if not any(e[0] == "mp3 без numpy" for e in ERRORS):
         print("0. MP3 без numpy: микшер поднимается, синтез выключен OK")
     from gear_puzzle.main import main as entry_main
-    import gear_puzzle.__main__  # noqa: F401 — точка входа -m gear_puzzle
+    import importlib
+    importlib.import_module("gear_puzzle.__main__")
     assert callable(entry_main)
     print("0.5. python -m gear_puzzle: модуль main импортируется OK")
     g = Game()
@@ -192,6 +193,14 @@ def main():
     with open(RECORDS_PATH, "w", encoding="utf-8") as f:
         json.dump({"music_vol": 9, "records": {}}, f)
     assert load_records()["music_vol"] == 1.0
+    with open(RECORDS_PATH, "w", encoding="utf-8") as f:
+        json.dump({"save": {"n": 5, "grid": {"0,0": "driver"}},
+                   "records": {}}, f)
+    assert "save" not in load_records()
+    with open(RECORDS_PATH, "w", encoding="utf-8") as f:
+        json.dump({"save": {"n": 4, "grid": {}, "solved": {}, "angles": {}},
+                   "records": {}}, f)
+    assert "save" not in load_records()
     print("6. мусорный файл рекордов нормализован")
 
     # 7. все клавиши во всех состояниях
@@ -221,6 +230,9 @@ def main():
     step(g)
     # курсор изначально на первой золотой шестерёнке
     assert g.kb_cursor is not None, "kb_cursor не инициализирован"
+    # стрелки не должны обрабатываться как −/+ громкости (пустой unicode)
+    assert not g._volume_key(key(pygame.K_DOWN), "minus")
+    assert not g._volume_key(key(pygame.K_DOWN), "plus")
 
     def kshift(ddir):
         code = {(1, 0): pygame.K_DOWN, (-1, 0): pygame.K_UP,
@@ -498,7 +510,7 @@ def main():
     print("8.5. музыка: -/+/0, индикатор, сохранение, возобновление, темы OK")
 
     # 9. инварианты генерации на большой выборке
-    from gear_puzzle.levels import gen_level, scrambled_from
+    from gear_puzzle.levels import scrambled_from
     rng = random.Random(12345)
     bad = 0
     for _ in range(60):
@@ -514,6 +526,18 @@ def main():
     empty_drv[(3, 0)] = "driver"
     assert not is_connected(empty_drv, 4)
     print("9.5. is_connected без мотора/выхода не падает OK")
+    bad_camp = bad_1 = 0
+    for idx, lv in enumerate(CAMPAIGN_LEVELS):
+        r = random.Random("stress-camp-{}".format(idx))
+        solved = gen_level(lv["n"], lv["fixed"], lv["spare"], r)
+        sc = scrambled_from(solved, lv["n"], lv["moves"], r)
+        if is_connected(sc, lv["n"]):
+            bad_camp += 1
+        if has_one_move_win(sc, lv["n"]):
+            bad_1 += 1
+    assert bad_camp == 0 and bad_1 == 0, \
+        "кампания: замкнутых = {}, победа в 1 ход = {}".format(bad_camp, bad_1)
+    print("9.6. кампания: старты без замкнутой цепи и без победы в 1 ход OK")
 
     print("\n=== ОШИБОК:", len(ERRORS), "===")
     for name, tb in ERRORS[:6]:

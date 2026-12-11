@@ -7,6 +7,7 @@ venv/
 
 # Игра создаёт файл автоматически рядом с main.py
 gear_puzzle_records.json
+gear_puzzle_records.json.tmp
 
 # IDE / ОС
 .idea/
